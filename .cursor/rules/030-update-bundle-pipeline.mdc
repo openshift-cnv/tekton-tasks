@@ -127,12 +127,14 @@ BUNDLE_VERSION = "4.20.8-rhel9.47"  (from build-bundle.json → Tekton result)
 
 ## Known Gotchas
 
-1. **Double kubectl fetch (Step 1, Phase 1)**: The snapshot is fetched once via `exec_action` (for logging) and once directly (for data capture). `exec_action` runs in a subshell so its output cannot be captured by the caller. Future fix: write output to a temp file.
+1. **Double kubectl fetch (Step 1, Phase 1)**: The snapshot is fetched once via `exec_action` (for logging) and once directly (for data capture). Use `run_capture()` from `.cursor/rules/020-execution-layer-reference.mdc` (`timeout bash -c` isolating stdout/stderr to temp files) when migrating `update-bundle` (`VMER-2555`).
 
-2. **Token in git clone log (Step 1, Phase 2)**: `REPO_URL_WITH_AUTH` embeds the GitLab token and is logged by `exec_action`'s CMD line. Consider sanitizing the display URL.
+2. **Token in git clone URL (`VMER-2555`)**: `pipelines/update-bundle.yaml:212-221` currently passes `oauth2:${GITLAB_TOKEN}@` through `exec_action` (echoed by `CMD: $cmd`, persisted in `.git/config`, and reachable by Datadog's `1500`B tail); remediation (move to exported `GIT_ASKPASS` + single-quoted `$cmd` and align `FINAL_EXIT_CODE=""` per `.cursor/rules/020-execution-layer-reference.mdc`) is tracked in `VMER-2555`.
 
 3. **jq null OS field**: The jq expression at Step 1 line 345 always produces a dash (`X.Y.Z-{os}.{release}`). If `.os` is null in `build-bundle.json`, BUNDLE_VERSION becomes `4.12.36-null.36`. The hydration code guards against `OS_SUFFIX == "null"`.
 
 4. **Tekton result size limit**: Individual results are capped at ~4KB. If `snapshots-to-release` JSON grows large (many components), it may exceed this. Monitor snapshot counts.
 
-5. **exec_action subshell environment**: `exec_action` runs commands via `timeout ... bash -c "..."`. The child process inherits `HOME` and all exported vars, but does NOT have access to unexported shell functions. Use `export -f` when passing functions.
+5. **exec_action subshell environment**: `exec_action` runs commands via `timeout ... bash -c "..."`, inheriting `HOME` and exported env vars (`export VAR` / `export -f` for functions) while keeping credentials in `GIT_ASKPASS` or exported env vars rather than inline `$cmd` text (see `.cursor/rules/020-execution-layer-reference.mdc`).
+
+6. **`notify-datadog` git revision pin (`VMER-2555`)**: `pipelines/update-bundle.yaml:885` still pins `finally.notify-datadog` to `4570fc6bdd4d0c3d9f872d94a22ba0bd92cf75ec` (`v1.0`); bumping it to `>= b9392e9cbb31fd9d9ed87296d6d92881311410a7` (`v1.1`, `VMER-2649`) alongside `pipelines/README.md:60` validation doc cleanup is tracked in `VMER-2555`.

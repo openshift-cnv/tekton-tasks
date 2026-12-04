@@ -1,9 +1,35 @@
+# fbc/fbc-post-release.yaml
 # @ai-rules:
-# 1. [Pattern]: Task results written to /tekton/results/* must be emitted before any `exit 1` in a step's
-#    script to survive into the `finally` block -- see get-info's results, which are defaulted up front and
-#    overwritten on each success/failure path (e.g. release-failed, application, component, release-name).
-# 2. [Gotcha]: Multiple `when` entries under the same task are AND-ed, not OR-ed.
-# 3. [Constraint]: Task results have a ~4KB size limit (Tekton default).
+# 1. [Pattern]: Initialize all 10 /tekton/results/* files upfront before any error exit;
+#    execution_summary() and on_err() MUST capture local script_exit_code=$? / local rc=$? on line 1
+#    BEFORE `{ set +x; } 2>/dev/null`; step timeouts (10m/3m inside task 30m) ensure Tekton's
+#    entrypoint flushes results to finally.notify-datadog on step timeout while giving 17m Pod Pending margin.
+# 2. [Pattern]: step-update-smartsheet sets onError: continue to absorb non-zero script exits while
+#    its 90s internal SMARTSHEET_DEADLINE inside the 180s step timeout prevents DeadlineExceeded.
+# 3. [Gotcha]: Multiple `when` entries under the same task are AND-ed; finally.slack-webhook-notification
+#    (timeout: 3m, fail-safe FINAL_EXIT_CODE=0) gates solely on `tasks.status in ["Failed"]` (skipped
+#    natively on dummy-bundle exit 0) and queries plain kubectl TaskRun List (.type == "Succeeded") +
+#    K8S_NAME_RE-validated `--` Snapshot/Release hybrid fallback.
+# 4. [Constraint]: Kubernetes caps each step container's /dev/termination-log (Tekton results) at 4096B
+#    (error-summary <200 chars), while Tekton place-scripts base64-encodes inline script: blocks into
+#    init-container argv subject to Linux MAX_ARG_STRLEN (128 KiB; combined raw step scripts <65536B);
+#    error-first pure-ASCII === WARNINGS / === ERRORS tail stays <600B inside Datadog's 1500B tail window.
+# 5. [Contract]: Strict all-4 'dummy' skip contract (channel, image, hco-bundle-version, hco-bundle-url
+#    all equal 'dummy'); real bundles require anchored registry/repo@sha256: digest, https:// or schemaless
+#    OCI tag/@sha256: hco-bundle-url, and one of 4 channels (candidate, stable, dev-preview, nightly).
+#    Konflux EC owns commit provenance while allowed_git_repo_re enforces Snapshot git repo URL hygiene;
+#    Attempt-1+ payload lane downgrade guard fails closed unless task-local allow_lane_downgrade="true".
+# 6. [Architecture]: Transitional Smartsheet touchpoints are fenced with
+#    `# --- BEGIN/END TRANSITIONAL SMARTSHEET (J8: VMER-53 / VMER-1822) ---` for pre-mid-Jan 2027 removal;
+#    ${SHARED_DIR}/smartsheet-lib.sh via taskSpec.volumes (shared-data emptyDir) defines 2-phase Smartsheet
+#    L2 ownership (FBC Stage/Prod, Run, Channel written by report-fbc-build-status.yaml on build and updated
+#    by fbc-post-release.yaml on release failure or Succeeded retry self-healing via canonical bundle-derived
+#    vX.Y L0 lookup and `| last` exact BundleID match, zero fallback).
+# 7. [Security]: finally.notify-datadog is pinned to b9392e9cbb31fd9d9ed87296d6d92881311410a7 (v1.1,
+#    VMER-2649, where PARAM_TAGS env: and kctl() _xt xtrace suppression are active; keep 0 debug params;
+#    VMER-2555 tracks pipelines/update-bundle.yaml:885). Bind all Tekton params/context via env: (0 envFrom),
+#    place all optional: true secretKeyRef entries strictly AFTER all value: entries to prevent kubelet
+#    $(VAR) secret expansion, and guard secrets with GIT_ASKPASS, _xt, and quoted "${tok}" redaction.
 ---
 apiVersion: tekton.dev/v1
 kind: Pipeline
@@ -20,8 +46,15 @@ spec:
       type: string
     - name: environment
       type: string
+    - name: release
+      type: string
+      default: ""
+    - name: debug
+      type: string
+      default: "false"
   tasks:
     - name: get-info
+      timeout: "30m"
       params:
         - name: SNAPSHOT
           value: "$(params.snapshot)"
@@ -31,6 +64,10 @@ spec:
           value: "$(params.releaseplan_id)"
         - name: ENVIRONMENT
           value: "$(params.environment)"
+        - name: RELEASE
+          value: "$(params.release)"
+        - name: DEBUG
+          value: "$(params.debug)"
       taskSpec:
         params:
           - name: SNAPSHOT
@@ -41,9 +78,25 @@ spec:
             type: string
           - name: ENVIRONMENT
             type: string
+          - name: RELEASE
+            type: string
+            default: ""
+          - name: DEBUG
+            type: string
+            default: "false"
+          - name: allowed_git_repo_re
+            type: string
+            default: '^https://github\.com/openshift-cnv/cnv-fbc(\.git)?$'
+          - name: allow_lane_downgrade
+            type: string
+            default: "false"
+            description: Opt-in override ("true") permitting intentional payload lane version rollbacks
+        volumes:
+          - name: shared-data
+            emptyDir: {}
         results:
           - name: channel
-            description: Release channel (candidate or stable)
+            description: Release channel (candidate, stable, dev-preview, or nightly)
           - name: environment
             description: Release environment (stage or production)
           - name: hco-bundle-version
@@ -55,137 +108,51 @@ spec:
           - name: release-name
             description: Release CR name
           - name: release-failed
-            description: '"release-failed" when ManagedPipelineProcessed != True; used by the finally block to suppress the Slack alert (the release pipeline reports release status).'
+            description: '"release-failed" when ManagedPipelineProcessed != True, else "release-not-failed"; exported to Datadog tags and Slack failure header classification'
+          - name: skip-reason
+            description: Skip reason ("none" or "dummy-bundle")
+          - name: smartsheet-status
+            description: Smartsheet update status enum for Datadog observability
+          - name: error-summary
+            description: 'Sanitized single-line failure summary (<200 chars) surfaced as Slack *Reason:*; Datadog scrapes the <600B pure-ASCII stdout tail'
         steps:
           - name: get-info
-            image: quay.io/konflux-ci/release-service-utils:105474114b10c0bd52eda96bc67490447131b784
-            envFrom:
-              - secretRef:
-                  name: cnv-ci-release-token
-            script: |
-              #!/usr/bin/env bash
-              set -eo pipefail
-
-              printf 'unknown' > /tekton/results/application
-              printf 'unknown' > /tekton/results/component
-              printf 'unknown' > /tekton/results/release-name
-              printf 'unknown' > /tekton/results/channel
-              printf 'unknown' > /tekton/results/hco-bundle-version
-              printf 'release-not-failed' > /tekton/results/release-failed
-
-              snapshot_id=$(echo "$(params.SNAPSHOT)" | awk -F'/' '{print $2}')
-              release_id=$(kubectl get release --sort-by=.metadata.creationTimestamp -o json | \
-              jq -r --arg snapshot "${snapshot_id}" --arg releaseplan "$(params.RELEASEPLAN_ID)" \
-              '.items[] | select(.spec.snapshot == $snapshot and .spec.releasePlan == $releaseplan) | .metadata.name' | tail -n 1)
-
-              snapshot_data=$(kubectl get snapshot "${snapshot_id}" -oyaml)
-              echo "${snapshot_data}" | yq '.spec.application' | tr -d '\n' > /tekton/results/application
-              echo "${snapshot_data}" | yq '.spec.components[0].name' | tr -d '\n' > /tekton/results/component
-              printf '%s' "${release_id}" > /tekton/results/release-name
-
-              released_status=$(kubectl get release "${release_id}" -oyaml | yq '.status.conditions[] | select(.type == "ManagedPipelineProcessed") | .status')
-              if [ "$released_status" != "True" ]; then
-                echo "Release failed. Not continuing with post-release."
-                printf 'release-failed' > /tekton/results/release-failed
-                exit 1
-              fi
-
-              cnv_version="$(params.CNV_VERSION)"
-              fbc_fragment=$(echo "${snapshot_data}" | yq '.spec.components[0].containerImage')
-              index_image=$(kubectl get release "${release_id}" -oyaml | yq ".status.artifacts.index_image.\"${cnv_version}\".index_image")
-              from_index="registry-proxy.engineering.redhat.com/rh-osbs/iib-pub-pending:${cnv_version}"
-
-              git_commit=$(echo "${snapshot_data}" | yq '.spec.components[0].source.git.revision')
-              git_repo=$(echo "${snapshot_data}" | yq '.spec.components[0].source.git.url')
-              gitfbcdir=$(mktemp -d) && cd "${gitfbcdir}"
-              git init
-              git remote add origin "${git_repo}.git"
-              git fetch origin "${git_commit}" --depth 1
-              git checkout "${git_commit}"
-              image_sha=$(yq '.image' ${cnv_version}/updated_image.yaml)
-              channel=$(yq '.channel' ${cnv_version}/updated_image.yaml)
-              hco_bundle_version=$(yq '.hco-bundle-version' ${cnv_version}/updated_image.yaml)
-              hco_bundle_url=$(yq '.hco-bundle-url' ${cnv_version}/updated_image.yaml)
-
-              # Write results early so finally block has real values even if later steps fail
-              printf '%s' "${channel}" > /tekton/results/channel
-              printf '%s' "${hco_bundle_version}" > /tekton/results/hco-bundle-version
-
-              if [[ $hco_bundle_version == v4.99* ]]; then
-                cnv_version="v4.99"
-              fi
-
-              gitpayloaddir=$(mktemp -d) && cd "${gitpayloaddir}"
-              # github_token and github_username are injected from cnv-ci-release-token secret
-              git clone https://${github_token}@github.com/openshift-cnv/cnv-fbc-payloads-new.git && cd cnv-fbc-payloads-new
-              git config --global user.name "${github_username}"
-              git config --global user.email "no-reply@redhat.com"
-
-              case $(params.ENVIRONMENT) in
-              "production")
-                NEXT_STAGE="verify-production-release"
-                ;;
-              "stage")
-                NEXT_STAGE="stage"
-                ;;
-              *)
-                echo "Unknown environment: $(params.ENVIRONMENT)"
-                exit 1
-                ;;
-              esac
-              save_folder="${cnv_version//./-}/lanes/${channel}/${NEXT_STAGE}"
-              mkdir -p "${save_folder}"
-              echo "" > "${save_folder}/payload.yaml"
-              yq e ".index_image = \"${index_image}\"" -i ${save_folder}/payload.yaml
-              yq e ".snapshot_id = \"${snapshot_id}\"" -i ${save_folder}/payload.yaml
-              yq e ".from_index = \"${from_index}\"" -i ${save_folder}/payload.yaml
-              yq e ".fbc_fragment = \"${fbc_fragment}\"" -i ${save_folder}/payload.yaml
-              yq e ".channel = \"${channel}\"" -i ${save_folder}/payload.yaml
-              yq e ".hco_bundle_registry_by_sha = \"${image_sha}\"" -i ${save_folder}/payload.yaml
-              image_base=$(echo "${image_sha}" | cut -d'@' -f1)
-              yq e ".hco_bundle_registry_by_tag = \"${image_base}:${hco_bundle_version}\"" -i ${save_folder}/payload.yaml
-              yq e ".hco_bundle_version = \"${hco_bundle_version}\"" -i ${save_folder}/payload.yaml
-              yq e ".hco_bundle_url = \"${hco_bundle_url}\"" -i ${save_folder}/payload.yaml
-              # Add the minor version number from the bundle for Kargo
-              yq e '.minorVersion = (.hco_bundle_version | split("-") | .[0])' -i ${save_folder}/payload.yaml
-              yq e '.rhelVersion = (.minorVersion | split(".") | .[3])' -i ${save_folder}/payload.yaml
-              yq e ".version = \"${cnv_version//./-}\"" -i ${save_folder}/payload.yaml
-              yq e ".releasePlan = \"${NEXT_STAGE}\"" -i ${save_folder}/payload.yaml
-              yq e ".freightName = \"${snapshot_id}\"" -i ${save_folder}/payload.yaml
-              yq e ".freightID = null" -i ${save_folder}/payload.yaml
-              yq e ".prNumber = null" -i ${save_folder}/payload.yaml
-              # add a firstRelease flag to the payload
-              patch_version=$(echo "$hco_bundle_version" | grep -oP 'v\d+\.\d+\.\K\d+')
-              if [ "$patch_version" -eq 0 ]; then
-                yq -i '.firstRelease = true' ${save_folder}/payload.yaml
-              else
-                yq -i '.firstRelease = false' ${save_folder}/payload.yaml
-              fi
-
-
-              git add .
-              git commit -m "Update payload $hco_bundle_version"
-
-              MAX_RETRIES=5
-              for attempt in $(seq 1 $MAX_RETRIES); do
-                if git push origin main; then
-                  echo "Push succeeded on attempt ${attempt}"
-                  break
-                fi
-                if [ "$attempt" -eq "$MAX_RETRIES" ]; then
-                  echo "Push failed after ${MAX_RETRIES} attempts"
-                  exit 1
-                fi
-                echo "Push rejected (attempt ${attempt}/${MAX_RETRIES}), rebasing..."
-                git pull --rebase origin main
-              done
-
-              echo -n "${channel}" > /tekton/results/channel
-              echo -n "$(params.ENVIRONMENT)" > /tekton/results/environment
-              echo -n "${hco_bundle_version}" > /tekton/results/hco-bundle-version
-          - name: update-smartsheet
-            image: quay.io/konflux-ci/release-service-utils@sha256:dd7fa6a8d8ade6fbc3ad30d974bb72cdefbdf7fd6a9eafa19c09d0146ece67c1
+            image: quay.io/konflux-ci/release-service-utils@sha256:d9c43a6cae7e5531652feeddf28f88505492a907e2ec1092a622ad99bde5a415
+            timeout: "10m"
+            volumeMounts:
+              - name: shared-data
+                mountPath: /var/shared
             env:
+              - name: SNAPSHOT
+                value: "$(params.SNAPSHOT)"
+              - name: CNV_VERSION
+                value: "$(params.CNV_VERSION)"
+              - name: RELEASEPLAN_ID
+                value: "$(params.RELEASEPLAN_ID)"
+              - name: ENVIRONMENT
+                value: "$(params.ENVIRONMENT)"
+              - name: RELEASE
+                value: "$(params.RELEASE)"
+              - name: DEBUG
+                value: "$(params.DEBUG)"
+              - name: ALLOWED_GIT_REPO_RE
+                value: "$(params.allowed_git_repo_re)"
+              - name: ALLOW_LANE_DOWNGRADE
+                value: "$(params.allow_lane_downgrade)"
+              - name: PIPELINERUN_NAME
+                value: "$(context.pipelineRun.name)"
+              - name: github_token
+                valueFrom:
+                  secretKeyRef:
+                    name: cnv-ci-release-token
+                    key: github_token
+                    optional: true
+              - name: github_username
+                valueFrom:
+                  secretKeyRef:
+                    name: cnv-ci-release-token
+                    key: github_username
+                    optional: true
               - name: SMARTSHEET_TOKEN
                 valueFrom:
                   secretKeyRef:
@@ -200,174 +167,1330 @@ spec:
                     optional: true
             script: |
               #!/usr/bin/env bash
-              set -u
 
-              ENVIRONMENT=$(cat /tekton/results/environment)
-              if [[ "$ENVIRONMENT" != "production" ]]; then
-                echo "Skipping Smartsheet update: environment is '${ENVIRONMENT}', not 'production'"
-                exit 0
-              fi
+              # ============================================================
+              # EXECUTION LAYER - Fail-fast non-masking wrapper
+              # ============================================================
+              TEKTON_RESULTS_DIR="${TEKTON_RESULTS_DIR:-/tekton/results}"
+              SHARED_DIR="${SHARED_DIR:-/var/shared}"
+              SCRIPT_START=$(date +%s)
+              STEP_DEADLINE=$(( SCRIPT_START + ${GETINFO_STEP_BUDGET_SECS:-510} ))
+              declare -a ACTION_LOG=()
+              declare -a WARN_LOG=()
+              declare -a ERROR_LOG=()
+              FINAL_EXIT_CODE=""
+              SMARTSHEET_STATUS="not-applicable"
+              ASKPASS_SCRIPT=""
+              gitfbcdir=""
+              gitpayloaddir=""
 
-              CHANNEL=$(cat /tekton/results/channel)
-              HCO_BUNDLE_VERSION=$(cat /tekton/results/hco-bundle-version)
-
-              echo "=== FBC Prod Release Smartsheet Update ==="
-              echo "Environment: $ENVIRONMENT"
-              echo "Channel:     $CHANNEL"
-              echo "Bundle:      $HCO_BUNDLE_VERSION"
-              echo ""
-
-              fail_safe() {
-                echo ""
-                echo "╔═════════════════════════════════════════"
-                echo "║ WARN: Smartsheet update failed"
-                echo "║ Reason:  $1"
-                echo "║ Channel: ${CHANNEL:-unknown}"
-                echo "║ Bundle:  ${HCO_BUNDLE_VERSION:-unknown}"
-                echo "║ Payload git push was NOT affected"
-                echo "╚═════════════════════════════════════════"
-                exit 0
+              write_result() {
+                local name="$1" val="${2:-}"
+                mkdir -p "${TEKTON_RESULTS_DIR}"
+                val=$(printf '%s' "${val}" | tr -d ',\r\n')
+                printf '%s' "${val}" > "${TEKTON_RESULTS_DIR}/${name}"
               }
 
-              if [[ -z "${SMARTSHEET_TOKEN:-}" || -z "${SHEET_ID:-}" ]]; then
-                fail_safe "smartsheets secret not configured (missing token or SheetId)"
-              fi
+              record_warn() {
+                local _xt="false"
+                [[ $- == *x* ]] && _xt="true"
+                { set +x; } 2>/dev/null
+                local msg="$*"
+                if [[ -n "${github_token:+x}" && -n "${github_token}" ]]; then
+                  msg="${msg//"${github_token}"/[REDACTED]}"
+                fi
+                if [[ -n "${SMARTSHEET_TOKEN:+x}" && -n "${SMARTSHEET_TOKEN}" ]]; then
+                  msg="${msg//"${SMARTSHEET_TOKEN}"/[REDACTED]}"
+                fi
+                if [[ -n "${SHEET_ID:+x}" && -n "${SHEET_ID}" ]]; then
+                  msg="${msg//"${SHEET_ID}"/[REDACTED]}"
+                fi
+                msg=$(printf '%s' "${msg}" | tr '\r\n' '  ')
+                echo "WARN: ${msg}"
+                WARN_LOG+=("${msg}")
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+              }
 
-              VERSION=$(echo "$HCO_BUNDLE_VERSION" | grep -oP 'v?\d+\.\d+' | head -1)
-              if [[ -z "$VERSION" ]]; then
-                fail_safe "Could not derive version from $HCO_BUNDLE_VERSION"
-              fi
+              record_error() {
+                local _xt="false"
+                [[ $- == *x* ]] && _xt="true"
+                { set +x; } 2>/dev/null
+                local msg="$*"
+                if [[ -n "${github_token:+x}" && -n "${github_token}" ]]; then
+                  msg="${msg//"${github_token}"/[REDACTED]}"
+                fi
+                if [[ -n "${SMARTSHEET_TOKEN:+x}" && -n "${SMARTSHEET_TOKEN}" ]]; then
+                  msg="${msg//"${SMARTSHEET_TOKEN}"/[REDACTED]}"
+                fi
+                if [[ -n "${SHEET_ID:+x}" && -n "${SHEET_ID}" ]]; then
+                  msg="${msg//"${SHEET_ID}"/[REDACTED]}"
+                fi
+                msg=$(printf '%s' "${msg}" | tr '\r\n' '  ' | tr -d ',')
+                msg="${msg:0:190}"
+                echo "ERROR: ${msg}"
+                ERROR_LOG+=("${msg}")
+                if [[ "${#ERROR_LOG[@]}" -eq 1 ]]; then
+                  write_result "error-summary" "${msg}"
+                fi
+                FINAL_EXIT_CODE=1
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+              }
 
-              BUNDLE_ID_VALUE=$(echo "$HCO_BUNDLE_VERSION" | sed 's/-\(rhel[0-9]*\)\./.\1-/')
-              echo "Version row:  $VERSION"
-              echo "BundleID:     $BUNDLE_ID_VALUE"
-              echo ""
+              exec_action() {
+                local action_name="$1"
+                local timeout_secs="${2:-60}"
+                shift 2
+                local cmd="$*"
+                local now remaining effective_timeout
+                now=$(date +%s)
+                remaining=$(( STEP_DEADLINE - now ))
+                if (( remaining < 5 )); then
+                  record_error "budget-exhausted:${action_name}"
+                  ACTION_LOG+=("TIMEOUT|${action_name}|exit=124|0s")
+                  return 124
+                fi
+                effective_timeout=$(( timeout_secs < remaining ? timeout_secs : remaining ))
+                local start_ts=${now}
+                echo ""
+                echo "┌─────────────────────────────────────────────────────────────"
+                echo "│ ACTION: ${action_name}"
+                echo "│ CMD: ${cmd}"
+                echo "│ TIMEOUT: ${effective_timeout}s"
+                echo "├─────────────────────────────────────────────────────────────"
+                local output="" exit_code=0
+                output=$(timeout "${effective_timeout}" bash -c "${cmd}" 2>&1) || exit_code=$?
+                local end_ts duration status
+                end_ts=$(date +%s)
+                duration=$(( end_ts - start_ts ))
+                if [[ -n "${output}" ]]; then
+                  printf '%s\n' "${output}" | sed 's/^/│ /'
+                fi
+                if [[ "${exit_code}" -eq 0 ]]; then
+                  status="OK"
+                elif [[ "${exit_code}" -eq 124 ]]; then
+                  status="TIMEOUT"
+                else
+                  status="FAILED"
+                fi
+                echo "├─────────────────────────────────────────────────────────────"
+                echo "│ STATUS: ${status} (exit: ${exit_code}, duration: ${duration}s)"
+                echo "└─────────────────────────────────────────────────────────────"
+                ACTION_LOG+=("${status}|${action_name}|exit=${exit_code}|${duration}s")
+                return "${exit_code}"
+              }
 
-              smartsheet_api_call() {
-                local METHOD="$1" ENDPOINT="$2" DATA="${3:-}"
-                local MAX_RETRIES=3 RETRY_DELAY=2
+              run_capture() {
+                local action_name="$1"
+                local timeout_secs="$2"
+                local out_var="$3"
+                shift 3
+                local cmd="$*"
+                local now remaining effective_timeout
+                now=$(date +%s)
+                remaining=$(( STEP_DEADLINE - now ))
+                if (( remaining < 5 )); then
+                  record_error "budget-exhausted:${action_name}"
+                  ACTION_LOG+=("TIMEOUT|${action_name}|exit=124|0s")
+                  return 124
+                fi
+                effective_timeout=$(( timeout_secs < remaining ? timeout_secs : remaining ))
+                local out_file err_file start_ts end_ts duration exit_code=0 status
+                out_file=$(mktemp)
+                err_file=$(mktemp)
+                start_ts=$(date +%s)
+                timeout "${effective_timeout}" bash -c "${cmd}" >"${out_file}" 2>"${err_file}" || exit_code=$?
+                end_ts=$(date +%s)
+                duration=$(( end_ts - start_ts ))
+                if [[ "${exit_code}" -eq 0 ]]; then
+                  status="OK"
+                  local captured_val=""
+                  captured_val=$(cat "${out_file}")
+                  printf -v "${out_var}" '%s' "${captured_val}"
+                else
+                  if [[ "${exit_code}" -eq 124 ]]; then
+                    status="TIMEOUT"
+                  else
+                    status="FAILED"
+                  fi
+                  if [[ -s "${err_file}" ]]; then
+                    local err_diag=""
+                    err_diag=$(tr '\r\n' '  ' < "${err_file}")
+                    record_warn "${action_name} failed (exit=${exit_code}): ${err_diag:0:180}"
+                  fi
+                fi
+                rm -f "${out_file}" "${err_file}"
+                ACTION_LOG+=("${status}|${action_name}|exit=${exit_code}|${duration}s")
+                return "${exit_code}"
+              }
 
-                for ((i=1; i<=MAX_RETRIES; i++)); do
-                  local CURL_ARGS=(-s -w "\n%{http_code}" -X "$METHOD"
-                    "https://api.smartsheet.com/2.0${ENDPOINT}"
-                    -H "Authorization: Bearer ${SMARTSHEET_TOKEN}"
-                    -H "Content-Type: application/json")
-                  [[ -n "$DATA" ]] && CURL_ARGS+=(-d "$DATA")
+              on_err() {
+                local rc=$?
+                { set +x; } 2>/dev/null
+                local lineno="${1:-unknown}"
+                if [[ "${#ERROR_LOG[@]}" -eq 0 ]]; then
+                  record_error "Uncaught command failure (exit=${rc} line=${lineno})"
+                fi
+                FINAL_EXIT_CODE="${FINAL_EXIT_CODE:-${rc}}"
+              }
 
-                  RESPONSE=$(curl "${CURL_ARGS[@]}" 2>/dev/null)
-                  HTTP_CODE=$(echo "$RESPONSE" | tail -1)
-                  BODY=$(echo "$RESPONSE" | sed '$d')
+              execution_summary() {
+                local script_exit_code=$?
+                { set +x; } 2>/dev/null
+                local effective_exit="${FINAL_EXIT_CODE:-$script_exit_code}"
+                if [[ "${effective_exit}" -ne 0 ]]; then
+                  if [[ "${#ERROR_LOG[@]}" -eq 0 ]]; then
+                    ERROR_LOG+=("Uncaught failure (exit=${effective_exit})")
+                  fi
+                  local cur_err_summary=""
+                  if [[ -f "${TEKTON_RESULTS_DIR}/error-summary" ]]; then
+                    cur_err_summary=$(cat "${TEKTON_RESULTS_DIR}/error-summary" 2>/dev/null || true)
+                  fi
+                  if [[ -z "${cur_err_summary}" ]]; then
+                    write_result "error-summary" "Uncaught failure (exit=${effective_exit})"
+                  fi
+                fi
+                if [[ -n "${SMARTSHEET_STATUS:-}" ]]; then
+                  write_result "smartsheet-status" "${SMARTSHEET_STATUS}"
+                fi
+                [[ -n "${ASKPASS_SCRIPT:-}" && -e "${ASKPASS_SCRIPT}" ]] && rm -f "${ASKPASS_SCRIPT}"
+                [[ -n "${gitfbcdir:-}" && -d "${gitfbcdir}" ]] && rm -rf "${gitfbcdir}"
+                [[ -n "${gitpayloaddir:-}" && -d "${gitpayloaddir}" ]] && rm -rf "${gitpayloaddir}"
 
-                  case "$HTTP_CODE" in
-                    200|201) echo "$BODY"; return 0 ;;
-                    429)
-                      echo "WARN: Rate limited, waiting ${RETRY_DELAY}s (attempt $i/$MAX_RETRIES)" >&2
-                      sleep "$RETRY_DELAY"; RETRY_DELAY=$((RETRY_DELAY * 2)) ;;
-                    401|403)
-                      echo "ERROR: Auth failed (HTTP $HTTP_CODE)" >&2; return 1 ;;
-                    *)
-                      echo "WARN: API error $HTTP_CODE (attempt $i/$MAX_RETRIES)" >&2
-                      sleep "$RETRY_DELAY"; RETRY_DELAY=$((RETRY_DELAY * 2)) ;;
+                local script_end total_duration
+                script_end=$(date +%s)
+                total_duration=$(( script_end - SCRIPT_START ))
+                echo ""
+                echo "╔═════════════════════════════════════════════════════════════"
+                echo "║ EXECUTION SUMMARY - step-get-info"
+                echo "║ Total Duration: ${total_duration}s"
+                echo "║ Final Exit Code: ${effective_exit}"
+                echo "╠═════════════════════════════════════════════════════════════"
+                local ok_count=0 fail_count=0 timeout_count=0 entry status action details
+                for entry in "${ACTION_LOG[@]}"; do
+                  status=$(printf '%s' "${entry}" | cut -d'|' -f1)
+                  action=$(printf '%s' "${entry}" | cut -d'|' -f2)
+                  details=$(printf '%s' "${entry}" | cut -d'|' -f3-)
+                  case "${status}" in
+                    OK) ok_count=$((ok_count + 1)); echo "║ ✓ ${action} (${details})" ;;
+                    FAILED) fail_count=$((fail_count + 1)); echo "║ ✗ ${action} (${details})" ;;
+                    TIMEOUT) timeout_count=$((timeout_count + 1)); echo "║ ⏱ ${action} (${details})" ;;
                   esac
                 done
-                echo "ERROR: Max retries exceeded" >&2; return 1
+                echo "╠═════════════════════════════════════════════════════════════"
+                echo "║ OK: ${ok_count} | FAILED: ${fail_count} | TIMEOUT: ${timeout_count}"
+                echo "╚═════════════════════════════════════════════════════════════"
+
+                local err_block="" warn_block=""
+                if [[ "${effective_exit}" -ne 0 || "${#ERROR_LOG[@]}" -gt 0 ]]; then
+                  err_block="=== ERRORS (exit=${effective_exit}) ==="$'\n'
+                  local idx_e=0 total_e="${#ERROR_LOG[@]}" san_e line_e
+                  for (( idx_e = 0; idx_e < total_e; idx_e++ )); do
+                    san_e=$(printf '%s' "${ERROR_LOG[$idx_e]}" | LC_ALL=C tr -cd '\11\40-\176')
+                    line_e="ERROR: ${san_e:0:180}"$'\n'
+                    if (( ${#err_block} + ${#line_e} + 28 > 380 )); then
+                      err_block+="... $(( total_e - idx_e )) more errors"$'\n'
+                      break
+                    fi
+                    err_block+="${line_e}"
+                  done
+                fi
+                if [[ "${#WARN_LOG[@]}" -gt 0 ]]; then
+                  local warn_budget=$(( 580 - ${#err_block} ))
+                  warn_block="=== WARNINGS (count=${#WARN_LOG[@]}) ==="$'\n'
+                  local idx_w=0 total_w="${#WARN_LOG[@]}" san_w line_w
+                  for (( idx_w = 0; idx_w < total_w; idx_w++ )); do
+                    san_w=$(printf '%s' "${WARN_LOG[$idx_w]}" | LC_ALL=C tr -cd '\11\40-\176')
+                    line_w="WARN: ${san_w:0:140}"$'\n'
+                    if (( ${#warn_block} + ${#line_w} + 30 > warn_budget )); then
+                      warn_block+="... $(( total_w - idx_w )) more warnings"$'\n'
+                      break
+                    fi
+                    warn_block+="${line_w}"
+                  done
+                fi
+                local ascii_tail="${warn_block}${err_block}"
+                if [[ -n "${ascii_tail}" ]]; then
+                  printf '%s' "${ascii_tail}" | LC_ALL=C tr -cd '\11\12\40-\176'
+                fi
+                exit "${effective_exit}"
               }
 
-              echo "Discovering Smartsheet columns..."
-              COLUMNS_JSON=$(smartsheet_api_call "GET" "/sheets/${SHEET_ID}/columns" "") \
-                || fail_safe "Column discovery failed"
+              write_payload_yaml() {
+                local minor_ver="${hco_bundle_version%%-*}"
+                local patch_ver="1"
+                if [[ "${hco_bundle_version}" =~ ^v[0-9]+\.[0-9]+\.([0-9]+) ]]; then
+                  patch_ver="${BASH_REMATCH[1]}"
+                fi
+                local payload_file="${save_folder}/payload.yaml"
+                mkdir -p "${save_folder}" && : > "${payload_file}" || return 1
+                VAL="${index_image}" yq e -i '.index_image = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${snapshot_id}" yq e -i '.snapshot_id = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${from_index}" yq e -i '.from_index = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${fbc_fragment}" yq e -i '.fbc_fragment = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${channel}" yq e -i '.channel = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${image_sha}" yq e -i '.hco_bundle_registry_by_sha = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${hco_bundle_registry_by_tag}" yq e -i '.hco_bundle_registry_by_tag = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${hco_bundle_version}" yq e -i '.hco_bundle_version = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${hco_bundle_url}" yq e -i '.hco_bundle_url = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${minor_ver}" yq e -i '.minorVersion = strenv(VAL)' "${payload_file}" || return 1
+                if [[ "${hco_bundle_version}" =~ (rhel[0-9]+) ]]; then
+                  RHEL_VERSION="${BASH_REMATCH[1]}" yq e -i '.rhelVersion = strenv(RHEL_VERSION)' "${payload_file}" || return 1
+                else
+                  yq e -i '.rhelVersion = null' "${payload_file}" || return 1
+                fi
+                VAL="${payload_version//./-}" yq e -i '.version = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${NEXT_STAGE}" yq e -i '.releasePlan = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${snapshot_id}" yq e -i '.freightName = strenv(VAL)' "${payload_file}" || return 1
+                yq e -i '.freightID = null' "${payload_file}" || return 1
+                yq e -i '.prNumber = null' "${payload_file}" || return 1
+                if (( 10#${patch_ver} == 0 )); then
+                  yq e -i '.firstRelease = true' "${payload_file}" || return 1
+                else
+                  yq e -i '.firstRelease = false' "${payload_file}" || return 1
+                fi
+              }
 
-              COL_NAME=$(echo "$COLUMNS_JSON" | jq -r '.data[] | select(.title=="Name") | .id')
-              COL_BUNDLEID=$(echo "$COLUMNS_JSON" | jq -r '.data[] | select(.title=="BundleID") | .id')
-              COL_CANDIDATE_PROD=$(echo "$COLUMNS_JSON" | jq -r '.data[] | select(.title=="Candidate Prod") | .id')
-              COL_CANDIDATE_DATE=$(echo "$COLUMNS_JSON" | jq -r '.data[] | select(.title=="Candidate Prod Date") | .id')
-              COL_STABLE_PROD=$(echo "$COLUMNS_JSON" | jq -r '.data[] | select(.title=="Stable Prod") | .id')
-              COL_STABLE_DATE=$(echo "$COLUMNS_JSON" | jq -r '.data[] | select(.title=="Stable Prod Date") | .id')
+              is_all_dummy_bundle() {
+                [[ "${channel:-}" == "dummy" && "${image_sha:-}" == "dummy" && "${hco_bundle_version:-}" == "dummy" && "${hco_bundle_url:-}" == "dummy" ]]
+              }
 
-              if [[ -z "$COL_NAME" || "$COL_NAME" == "null" ]]; then
-                fail_safe "Primary column 'Name' not found"
+              load_fbc_updated_image() {
+                local mode="${1:-strict}"
+                if [[ "${mode}" == "best-effort" ]]; then
+                  if [[ -z "${git_repo:-}" || ! "${git_repo}" =~ ${GIT_REPO_SCHEME_RE} || \
+                        -z "${ALLOWED_GIT_REPO_RE:-}" || ! "${git_repo}" =~ ${ALLOWED_GIT_REPO_RE} || \
+                        -z "${git_commit:-}" || ! "${git_commit}" =~ ${GIT_SHA_RE} ]]; then
+                    record_warn "Cannot inspect cnv-fbc during managed failure: invalid git_repo or git_commit"
+                    return 1
+                  fi
+                  gitfbcdir=$(mktemp -d) || return 1
+                  export GIT_FBC_DIR="${gitfbcdir}" GIT_FBC_REPO="${git_repo}" GIT_FBC_COMMIT="${git_commit}"
+                  local rem_fetch=$(( STEP_DEADLINE - $(date +%s) ))
+                  local fetch_to=$(( rem_fetch < 60 ? rem_fetch : 60 ))
+                  if (( fetch_to < 3 )) || ! timeout "${fetch_to}" bash -c 'cd "$GIT_FBC_DIR" && git init -q && git remote add origin "$GIT_FBC_REPO" && git fetch origin "$GIT_FBC_COMMIT" --depth 1 && git checkout -q "$GIT_FBC_COMMIT"' >/dev/null 2>&1; then
+                    record_warn "Failed best-effort cnv-fbc fetch (${git_commit:0:8}) during managed failure"
+                    return 1
+                  fi
+                  local updated_img_file="${gitfbcdir}/${cnv_version_raw}/updated_image.yaml"
+                  if [[ ! -f "${updated_img_file}" ]]; then
+                    record_warn "Missing ${cnv_version_raw}/updated_image.yaml during managed failure"
+                    return 1
+                  fi
+                else
+                  if [[ -z "${git_repo:-}" || ! "${git_repo}" =~ ${GIT_REPO_SCHEME_RE} ]]; then
+                    record_error "Invalid Snapshot git_repo URL: ${git_repo_raw:-empty}"
+                    return 1
+                  fi
+                  if [[ -z "${ALLOWED_GIT_REPO_RE:-}" || ! "${git_repo}" =~ ${ALLOWED_GIT_REPO_RE} ]]; then
+                    record_error "Snapshot git_repo not in allowlist: ${git_repo}"
+                    return 1
+                  fi
+                  if [[ -z "${git_commit:-}" || ! "${git_commit}" =~ ${GIT_SHA_RE} ]]; then
+                    record_error "Invalid Snapshot git_commit SHA: ${git_commit:-empty}"
+                    return 1
+                  fi
+                  gitfbcdir=$(mktemp -d) || return 1
+                  export GIT_FBC_DIR="${gitfbcdir}" GIT_FBC_REPO="${git_repo}" GIT_FBC_COMMIT="${git_commit}"
+                  if ! exec_action "Fetch cnv-fbc commit" 120 'cd "$GIT_FBC_DIR" && git init -q && git remote add origin "$GIT_FBC_REPO" && git fetch origin "$GIT_FBC_COMMIT" --depth 1 && git checkout -q "$GIT_FBC_COMMIT"'; then
+                    record_error "Failed to fetch cnv-fbc commit ${git_commit}"
+                    return 1
+                  fi
+                  local updated_img_file="${gitfbcdir}/${cnv_version_raw}/updated_image.yaml"
+                  if [[ ! -f "${updated_img_file}" ]]; then
+                    record_error "Missing ${cnv_version_raw}/updated_image.yaml in cnv-fbc@${git_commit:0:8}"
+                    return 1
+                  fi
+                fi
+                image_sha=$(yq -r '.image // ""' "${updated_img_file}" 2>/dev/null || true)
+                channel=$(yq -r '.channel // ""' "${updated_img_file}" 2>/dev/null || true)
+                hco_bundle_version=$(yq -r '.hco-bundle-version // ""' "${updated_img_file}" 2>/dev/null || true)
+                hco_bundle_url=$(yq -r '.hco-bundle-url // ""' "${updated_img_file}" 2>/dev/null || true)
+                return 0
+              }
+
+              guard_lane_version() {
+                local payload_path="${save_folder}/payload.yaml"
+                if [[ ! -f "${payload_path}" ]]; then
+                  return 0
+                fi
+
+                local remote_bundle_ver=""
+                remote_bundle_ver=$(yq -r '.hco_bundle_version // ""' "${payload_path}" 2>/dev/null || echo "")
+                if [[ -z "${remote_bundle_ver}" || "${remote_bundle_ver}" == "null" || ! "${remote_bundle_ver}" =~ ${BUNDLE_VER_RE} ]]; then
+                  if [[ "${ALLOW_LANE_DOWNGRADE:-false}" == "true" ]]; then
+                    record_warn "ALLOW_LANE_DOWNGRADE=true: overriding unreadable/malformed remote hco_bundle_version '${remote_bundle_ver}' on ${payload_path}"
+                    return 0
+                  fi
+                  record_error "Refusing lane downgrade on ${payload_path}: unreadable or malformed remote hco_bundle_version '${remote_bundle_ver:-empty}'"
+                  return 1
+                fi
+
+                local l_maj=0 l_min=0 l_pat=0 l_shape="" l_rhel=0 l_bld=0
+                if [[ "${hco_bundle_version}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)\.rhel([0-9]+)-([0-9]+)$ ]]; then
+                  l_maj="${BASH_REMATCH[1]}"; l_min="${BASH_REMATCH[2]}"; l_pat="${BASH_REMATCH[3]}"
+                  l_shape="rhel"; l_rhel="${BASH_REMATCH[4]}"; l_bld="${BASH_REMATCH[5]}"
+                elif [[ "${hco_bundle_version}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-rhel([0-9]+)\.([0-9]+)$ ]]; then
+                  l_maj="${BASH_REMATCH[1]}"; l_min="${BASH_REMATCH[2]}"; l_pat="${BASH_REMATCH[3]}"
+                  l_shape="rhel"; l_rhel="${BASH_REMATCH[4]}"; l_bld="${BASH_REMATCH[5]}"
+                elif [[ "${hco_bundle_version}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9]+)$ ]]; then
+                  l_maj="${BASH_REMATCH[1]}"; l_min="${BASH_REMATCH[2]}"; l_pat="${BASH_REMATCH[3]}"
+                  l_shape="legacy"; l_rhel=0; l_bld="${BASH_REMATCH[4]}"
+                else
+                  record_error "Refusing lane downgrade on ${payload_path}: invalid local hco_bundle_version '${hco_bundle_version}'"
+                  return 1
+                fi
+
+                local r_maj=0 r_min=0 r_pat=0 r_shape="" r_rhel=0 r_bld=0
+                if [[ "${remote_bundle_ver}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)\.rhel([0-9]+)-([0-9]+)$ ]]; then
+                  r_maj="${BASH_REMATCH[1]}"; r_min="${BASH_REMATCH[2]}"; r_pat="${BASH_REMATCH[3]}"
+                  r_shape="rhel"; r_rhel="${BASH_REMATCH[4]}"; r_bld="${BASH_REMATCH[5]}"
+                elif [[ "${remote_bundle_ver}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-rhel([0-9]+)\.([0-9]+)$ ]]; then
+                  r_maj="${BASH_REMATCH[1]}"; r_min="${BASH_REMATCH[2]}"; r_pat="${BASH_REMATCH[3]}"
+                  r_shape="rhel"; r_rhel="${BASH_REMATCH[4]}"; r_bld="${BASH_REMATCH[5]}"
+                elif [[ "${remote_bundle_ver}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9]+)$ ]]; then
+                  r_maj="${BASH_REMATCH[1]}"; r_min="${BASH_REMATCH[2]}"; r_pat="${BASH_REMATCH[3]}"
+                  r_shape="legacy"; r_rhel=0; r_bld="${BASH_REMATCH[4]}"
+                fi
+
+                local cmp_res="equal"
+                if (( 10#${l_maj} != 10#${r_maj} )); then
+                  (( 10#${l_maj} > 10#${r_maj} )) && cmp_res="higher" || cmp_res="lower"
+                elif (( 10#${l_min} != 10#${r_min} )); then
+                  (( 10#${l_min} > 10#${r_min} )) && cmp_res="higher" || cmp_res="lower"
+                elif (( 10#${l_pat} != 10#${r_pat} )); then
+                  (( 10#${l_pat} > 10#${r_pat} )) && cmp_res="higher" || cmp_res="lower"
+                elif [[ "${l_shape}" != "${r_shape}" ]]; then
+                  cmp_res="incomparable"
+                elif (( 10#${l_rhel} != 10#${r_rhel} )); then
+                  (( 10#${l_rhel} > 10#${r_rhel} )) && cmp_res="higher" || cmp_res="lower"
+                elif (( 10#${l_bld} != 10#${r_bld} )); then
+                  (( 10#${l_bld} > 10#${r_bld} )) && cmp_res="higher" || cmp_res="lower"
+                fi
+
+                case "${cmp_res}" in
+                  equal)
+                    return 0
+                    ;;
+                  higher)
+                    if (( ${attempt:-1} > 1 )) && [[ -n "$(git diff --name-only "${base_sha:-HEAD}" HEAD -- "${payload_path}" 2>/dev/null || true)" ]]; then
+                      record_warn "Advancing lane ${payload_path} over older concurrent build (remote=${remote_bundle_ver}, local=${hco_bundle_version})"
+                    fi
+                    return 0
+                    ;;
+                  lower|incomparable)
+                    if [[ "${ALLOW_LANE_DOWNGRADE:-false}" == "true" ]]; then
+                      record_warn "ALLOW_LANE_DOWNGRADE=true: overriding lane downgrade check on ${payload_path} (remote=${remote_bundle_ver}, local=${hco_bundle_version})"
+                      return 0
+                    fi
+                    record_error "Refusing lane downgrade on ${payload_path}: remote has ${remote_bundle_ver} vs local ${hco_bundle_version}"
+                    return 1
+                    ;;
+                esac
+              }
+
+              trap 'on_err "$LINENO"' ERR
+              trap execution_summary EXIT
+
+              if [[ "${DEBUG:-false}" == "true" ]]; then
+                set -x
               fi
-              if [[ -z "$COL_BUNDLEID" || "$COL_BUNDLEID" == "null" ]]; then
-                fail_safe "Column 'BundleID' not found"
+
+              set -eo pipefail
+
+              # Upfront 10-result initialization
+              write_result "channel" "unknown"
+              write_result "environment" "unknown"
+              write_result "hco-bundle-version" "unknown"
+              write_result "application" "unknown"
+              write_result "component" "unknown"
+              write_result "release-name" "unknown"
+              write_result "release-failed" "release-not-failed"
+              write_result "skip-reason" "none"
+              write_result "smartsheet-status" "not-applicable"
+              write_result "error-summary" ""
+
+              # --- BEGIN TRANSITIONAL SMARTSHEET (J8: VMER-53 / VMER-1822) ---
+              mkdir -p "${SHARED_DIR}"
+              cat <<'LIB' > "${SHARED_DIR}/smartsheet-lib.sh"
+              # /var/shared/smartsheet-lib.sh
+              smartsheet_normalize_bundle_id() {
+                printf '%s\n' "${1:-}" | sed 's/-\(rhel[0-9]*\)\./.\1-/'
+              }
+
+              smartsheet_col_id() {
+                local cols_json="${1:-}" title="${2:-}" cid=""
+                cid=$(jq -r --arg t "${title}" '[.data[]? | select(.title == $t) | .id] | first // empty' <<< "${cols_json}" 2>/dev/null) || return 1
+                if [[ "${cid}" =~ ^[0-9]+$ ]]; then
+                  printf '%s\n' "${cid}"
+                  return 0
+                fi
+                return 1
+              }
+
+              smartsheet_api_call() {
+                local _xt="false"
+                [[ $- == *x* ]] && _xt="true"
+                { set +x; } 2>/dev/null
+
+                local method="${1:-GET}" endpoint="${2:-}" data="${3:-}" out_var="${4:-}"
+                if [[ -z "${SMARTSHEET_TOKEN:+x}" || -z "${SMARTSHEET_TOKEN:-}" || -z "${SHEET_ID:+x}" || -z "${SHEET_ID:-}" ]]; then
+                  SMARTSHEET_STATUS="warn-missing-secret"
+                  if [[ "${_xt}" == "true" ]]; then set -x; fi
+                  return 1
+                fi
+
+                local rel_path="/sheet"
+                case "${endpoint}" in
+                  */columns) rel_path="/columns" ;;
+                  */rows) rel_path="/rows" ;;
+                  *) rel_path="/sheet" ;;
+                esac
+
+                local max_retries=3 retry_delay=2 i now deadline remaining max_time rc http_code body err_file resp_file
+                deadline="${SMARTSHEET_DEADLINE:-$(( $(date +%s) + ${SMARTSHEET_BUDGET_SECS:-90} ))}"
+
+                for (( i = 1; i <= max_retries; i++ )); do
+                  now=$(date +%s)
+                  remaining=$(( deadline - now ))
+                  if (( remaining <= 2 )); then
+                    echo "WARN: Smartsheet deadline exhausted (${remaining}s remaining)" >&2
+                    SMARTSHEET_STATUS="warn-api-error"
+                    if [[ "${_xt}" == "true" ]]; then set -x; fi
+                    return 1
+                  fi
+                  max_time=$(( remaining - 1 < 25 ? remaining - 1 : 25 ))
+
+                  resp_file=$(mktemp) || { if [[ "${_xt}" == "true" ]]; then set -x; fi; return 1; }
+                  err_file=$(mktemp) || { rm -f "${resp_file}"; if [[ "${_xt}" == "true" ]]; then set -x; fi; return 1; }
+
+                  local -a curl_args=(
+                    -sS --max-time "${max_time}"
+                    -o "${resp_file}" -w "%{http_code}"
+                    -X "${method}"
+                    "https://api.smartsheet.com/2.0${endpoint}"
+                    -H "Authorization: Bearer ${SMARTSHEET_TOKEN}"
+                    -H "Content-Type: application/json"
+                  )
+                  if [[ -n "${data}" ]]; then
+                    curl_args+=(-d "${data}")
+                  fi
+
+                  rc=0
+                  http_code=$(curl "${curl_args[@]}" 2>"${err_file}") || rc=$?
+                  body=$(cat "${resp_file}" 2>/dev/null || true)
+                  if [[ "${rc}" -ne 0 ]]; then
+                    local curl_err=""
+                    curl_err=$(tr '\r\n' '  ' < "${err_file}" 2>/dev/null || true)
+                    if [[ -n "${SMARTSHEET_TOKEN:+x}" && -n "${SMARTSHEET_TOKEN}" ]]; then
+                      curl_err="${curl_err//"${SMARTSHEET_TOKEN}"/[REDACTED]}"
+                    fi
+                    if [[ -n "${SHEET_ID:+x}" && -n "${SHEET_ID}" ]]; then
+                      curl_err="${curl_err//"${SHEET_ID}"/[REDACTED]}"
+                    fi
+                    echo "WARN: Smartsheet curl error rc=${rc} on ${method} ${rel_path}: ${curl_err}" >&2
+                    http_code="000"
+                  fi
+                  rm -f "${resp_file}" "${err_file}"
+
+                  case "${http_code}" in
+                    200|201)
+                      if [[ -n "${out_var}" ]]; then
+                        printf -v "${out_var}" '%s' "${body}"
+                      else
+                        printf '%s\n' "${body}"
+                      fi
+                      if [[ "${_xt}" == "true" ]]; then set -x; fi
+                      return 0
+                      ;;
+                    429|5[0-9][0-9]|000)
+                      echo "WARN: Smartsheet transient HTTP ${http_code} on ${method} ${rel_path} (attempt ${i}/${max_retries})" >&2
+                      if (( i < max_retries )); then
+                        now=$(date +%s)
+                        remaining=$(( deadline - now ))
+                        local d=$(( remaining - 2 < retry_delay ? remaining - 2 : retry_delay ))
+                        if (( d > 0 )); then
+                          sleep "${d}"
+                        fi
+                        retry_delay=$(( retry_delay * 2 ))
+                      fi
+                      ;;
+                    4[0-9][0-9])
+                      echo "WARN: Smartsheet non-retryable HTTP ${http_code} on ${method} ${rel_path}" >&2
+                      SMARTSHEET_STATUS="warn-api-error"
+                      if [[ "${_xt}" == "true" ]]; then set -x; fi
+                      return 1
+                      ;;
+                    *)
+                      echo "WARN: Smartsheet unexpected HTTP ${http_code} on ${method} ${rel_path} (attempt ${i}/${max_retries})" >&2
+                      if (( i < max_retries )); then
+                        now=$(date +%s)
+                        remaining=$(( deadline - now ))
+                        local d=$(( remaining - 2 < retry_delay ? remaining - 2 : retry_delay ))
+                        if (( d > 0 )); then
+                          sleep "${d}"
+                        fi
+                        retry_delay=$(( retry_delay * 2 ))
+                      fi
+                      ;;
+                  esac
+                done
+
+                SMARTSHEET_STATUS="warn-api-error"
+                if [[ "${_xt}" == "true" ]]; then set -x; fi
+                return 1
+              }
+
+              smartsheet_find_l2_row() {
+                local sheet_json="${1:-}" ver_key="${2:-}" bid="${3:-}" col_name="${4:-}" col_bid="${5:-}" out_var="${6:-}"
+                if [[ ! "${col_name}" =~ ^[0-9]+$ || ! "${col_bid}" =~ ^[0-9]+$ ]]; then
+                  SMARTSHEET_STATUS="warn-missing-column"
+                  return 1
+                fi
+                local ver_row_id="" app_row_id="" comp_row_id=""
+                ver_row_id=$(jq -r --arg v "${ver_key}" --argjson c "${col_name}" \
+                  '[.rows[]? | select(.parentId == null) | select(.cells[]? | select(.columnId == $c and .value == $v))] | first | .id // empty' \
+                  <<< "${sheet_json}" 2>/dev/null) || return 1
+                if [[ ! "${ver_row_id}" =~ ^[0-9]+$ ]]; then
+                  echo "WARN: Smartsheet L0 version row '${ver_key}' not found" >&2
+                  SMARTSHEET_STATUS="warn-row-not-found"
+                  return 1
+                fi
+
+                app_row_id=$(jq -r --arg app "hco-bundle-registry" --argjson c "${col_name}" --argjson pid "${ver_row_id}" \
+                  '[.rows[]? | select(.parentId == $pid) | select(.cells[]? | select(.columnId == $c and .value == $app))] | first | .id // empty' \
+                  <<< "${sheet_json}" 2>/dev/null) || return 1
+                if [[ ! "${app_row_id}" =~ ^[0-9]+$ ]]; then
+                  echo "WARN: Smartsheet L1 hco-bundle-registry row not found under '${ver_key}'" >&2
+                  SMARTSHEET_STATUS="warn-row-not-found"
+                  return 1
+                fi
+
+                comp_row_id=$(jq -r --arg bid "${bid}" --argjson cb "${col_bid}" --argjson pid "${app_row_id}" \
+                  '[.rows[]? | select(.parentId == $pid) | select(.cells[]? | select(.columnId == $cb and .value == $bid))] | last | .id // empty' \
+                  <<< "${sheet_json}" 2>/dev/null) || return 1
+                if [[ ! "${comp_row_id}" =~ ^[0-9]+$ ]]; then
+                  echo "WARN: Smartsheet L2 row with BundleID '${bid}' not found under '${ver_key}/hco-bundle-registry'" >&2
+                  SMARTSHEET_STATUS="warn-row-not-found"
+                  return 1
+                fi
+
+                if [[ -n "${out_var}" ]]; then
+                  printf -v "${out_var}" '%s' "${comp_row_id}"
+                else
+                  printf '%s\n' "${comp_row_id}"
+                fi
+                return 0
+              }
+
+              _smartsheet_update_release_status_impl() {
+                local mode="${1:-}" env_name="${2:-}" hco_bundle_version="${3:-}" run_name="${4:-}" channel="${5:-}" include_prod_cols="${6:-false}"
+                local display_status="" version_row_key="" bundle_id=""
+
+                case "${mode}" in
+                  succeeded) display_status="Succeeded" ;;
+                  failed)
+                    display_status="Failed"
+                    include_prod_cols="false"
+                    ;;
+                  *)
+                    SMARTSHEET_STATUS="warn-invalid-input"
+                    return 1
+                    ;;
+                esac
+
+                if [[ "${hco_bundle_version}" =~ ^(v[0-9]+\.[0-9]+)\. ]]; then
+                  version_row_key="${BASH_REMATCH[1]}"
+                else
+                  SMARTSHEET_STATUS="warn-invalid-input"
+                  return 1
+                fi
+
+                bundle_id=$(smartsheet_normalize_bundle_id "${hco_bundle_version}")
+
+                local cols_json=""
+                if ! smartsheet_api_call "GET" "/sheets/${SHEET_ID}/columns" "" cols_json; then
+                  return 1
+                fi
+                if ! jq -e 'type == "object" and (.data | type == "array")' <<< "${cols_json}" >/dev/null 2>&1; then
+                  echo "WARN: Smartsheet /columns returned malformed JSON" >&2
+                  return 1
+                fi
+
+                local col_name="" col_bundleid="" col_status="" col_run="" col_channel="" col_prod="" col_date=""
+                local status_title="" run_title="" chan_title=""
+                if [[ "${env_name}" == "production" ]]; then
+                  status_title="FBC Prod"
+                  run_title="FBC Prod Run"
+                  chan_title="FBC Prod Channel"
+                elif [[ "${env_name}" == "stage" ]]; then
+                  status_title="FBC Stage"
+                  run_title="FBC Stage Run"
+                  chan_title="FBC Stage Channel"
+                else
+                  SMARTSHEET_STATUS="warn-invalid-input"
+                  return 1
+                fi
+
+                if ! col_name=$(smartsheet_col_id "${cols_json}" "Name") || \
+                   ! col_bundleid=$(smartsheet_col_id "${cols_json}" "BundleID") || \
+                   ! col_status=$(smartsheet_col_id "${cols_json}" "${status_title}") || \
+                   ! col_run=$(smartsheet_col_id "${cols_json}" "${run_title}"); then
+                  echo "WARN: Smartsheet missing required status/key columns" >&2
+                  SMARTSHEET_STATUS="warn-missing-column"
+                  return 1
+                fi
+
+                col_channel=$(smartsheet_col_id "${cols_json}" "${chan_title}" || true)
+
+                if [[ "${include_prod_cols}" == "true" ]]; then
+                  local prod_title="" date_title=""
+                  case "${channel}" in
+                    candidate)
+                      prod_title="Candidate Prod"
+                      date_title="Candidate Prod Date"
+                      ;;
+                    stable)
+                      prod_title="Stable Prod"
+                      date_title="Stable Prod Date"
+                      ;;
+                    *)
+                      SMARTSHEET_STATUS="warn-invalid-input"
+                      return 1
+                      ;;
+                  esac
+                  if ! col_prod=$(smartsheet_col_id "${cols_json}" "${prod_title}") || \
+                     ! col_date=$(smartsheet_col_id "${cols_json}" "${date_title}"); then
+                    echo "WARN: Smartsheet missing required prod columns (${prod_title}/${date_title})" >&2
+                    SMARTSHEET_STATUS="warn-missing-column"
+                    return 1
+                  fi
+                fi
+
+                local sheet_json=""
+                if ! smartsheet_api_call "GET" "/sheets/${SHEET_ID}" "" sheet_json; then
+                  return 1
+                fi
+                if ! jq -e 'type == "object" and (.rows | type == "array")' <<< "${sheet_json}" >/dev/null 2>&1; then
+                  echo "WARN: Smartsheet /sheet returned malformed JSON" >&2
+                  return 1
+                fi
+
+                local row_id=""
+                if ! smartsheet_find_l2_row "${sheet_json}" "${version_row_key}" "${bundle_id}" "${col_name}" "${col_bundleid}" row_id; then
+                  return 1
+                fi
+
+                local cells_json=""
+                cells_json=$(jq -cn \
+                  --argjson cs "${col_status}" --arg st "${display_status}" \
+                  --argjson cr "${col_run}" --arg rn "${run_name}" \
+                  '[{columnId: $cs, value: $st}, {columnId: $cr, value: $rn}]') || return 1
+
+                if [[ "${col_channel}" =~ ^[0-9]+$ && -n "${channel}" ]]; then
+                  cells_json=$(jq -c --argjson cc "${col_channel}" --arg ch "${channel}" \
+                    '. + [{columnId: $cc, value: $ch}]' <<< "${cells_json}") || return 1
+                fi
+
+                if [[ "${include_prod_cols}" == "true" ]]; then
+                  local ts=""
+                  ts=$(date -Iseconds)
+                  cells_json=$(jq -c --argjson cp "${col_prod}" --argjson cd "${col_date}" --arg dt "${ts}" \
+                    '. + [{columnId: $cp, value: true}, {columnId: $cd, value: $dt}]' <<< "${cells_json}") || return 1
+                fi
+
+                local update_payload="" _put_body=""
+                update_payload=$(jq -cn --argjson rid "${row_id}" --argjson cells "${cells_json}" \
+                  '[{id: $rid, cells: $cells}]') || return 1
+
+                if ! smartsheet_api_call "PUT" "/sheets/${SHEET_ID}/rows" "${update_payload}" _put_body; then
+                  return 1
+                fi
+
+                SMARTSHEET_STATUS="updated"
+                return 0
+              }
+
+              smartsheet_update_release_status() {
+                local _xt="false"
+                [[ $- == *x* ]] && _xt="true"
+                { set +x; } 2>/dev/null
+                unset SMARTSHEET_DEADLINE
+                SMARTSHEET_DEADLINE=$(( $(date +%s) + ${SMARTSHEET_BUDGET_SECS:-90} ))
+                local _sm_rc=0
+                _smartsheet_update_release_status_impl "$@" || _sm_rc=$?
+                unset SMARTSHEET_DEADLINE
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+                return "${_sm_rc}"
+              }
+              LIB
+              chmod 644 "${SHARED_DIR}/smartsheet-lib.sh"
+              # shellcheck disable=SC1091
+              source "${SHARED_DIR}/smartsheet-lib.sh"
+              # --- END TRANSITIONAL SMARTSHEET (J8: VMER-53 / VMER-1822) ---
+
+              # Validate inputs & environment
+              K8S_NS_NAME_RE='^([a-z0-9]([-a-z0-9]*[a-z0-9])?/)?[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+              K8S_NAME_RE='^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+
+              if [[ -z "${CNV_VERSION:-}" || ! "${CNV_VERSION}" =~ ^v[0-9]+\.[0-9]+$ ]]; then
+                record_error "Invalid CNV_VERSION '${CNV_VERSION:-}' (expected vX.Y)"
+                exit 1
+              fi
+              if [[ -z "${SNAPSHOT:-}" || ! "${SNAPSHOT}" =~ ${K8S_NS_NAME_RE} ]]; then
+                record_error "Invalid SNAPSHOT '${SNAPSHOT:-}'"
+                exit 1
+              fi
+              snapshot_id="${SNAPSHOT##*/}"
+              if [[ ! "${snapshot_id}" =~ ${K8S_NAME_RE} ]]; then
+                record_error "Invalid extracted snapshot_id '${snapshot_id}'"
+                exit 1
+              fi
+              release_id=""
+              if [[ -n "${RELEASE:-}" ]]; then
+                if [[ ! "${RELEASE}" =~ ${K8S_NS_NAME_RE} ]]; then
+                  record_error "Invalid RELEASE '${RELEASE}'"
+                  exit 1
+                fi
+                release_id="${RELEASE##*/}"
+                if [[ ! "${release_id}" =~ ${K8S_NAME_RE} ]]; then
+                  record_error "Invalid extracted release_id '${release_id}'"
+                  exit 1
+                fi
+              fi
+              if [[ -z "${RELEASEPLAN_ID:-}" || ! "${RELEASEPLAN_ID}" =~ ${K8S_NAME_RE} ]]; then
+                record_error "Invalid RELEASEPLAN_ID '${RELEASEPLAN_ID:-}'"
+                exit 1
+              fi
+              if [[ -z "${PIPELINERUN_NAME:-}" || ! "${PIPELINERUN_NAME}" =~ ${K8S_NAME_RE} ]]; then
+                record_error "Invalid PIPELINERUN_NAME '${PIPELINERUN_NAME:-}'"
+                exit 1
+              fi
+              ALLOW_LANE_DOWNGRADE="${ALLOW_LANE_DOWNGRADE:-false}"
+              if [[ "${ALLOW_LANE_DOWNGRADE}" != "true" && "${ALLOW_LANE_DOWNGRADE}" != "false" ]]; then
+                record_error "Invalid ALLOW_LANE_DOWNGRADE '${ALLOW_LANE_DOWNGRADE}' (expected true or false)"
+                exit 1
               fi
 
-              case "$CHANNEL" in
-                "candidate")
-                  COL_PROD="$COL_CANDIDATE_PROD"
-                  COL_DATE="$COL_CANDIDATE_DATE"
-                  ;;
-                "stable")
-                  COL_PROD="$COL_STABLE_PROD"
-                  COL_DATE="$COL_STABLE_DATE"
-                  ;;
+              case "${ENVIRONMENT:-}" in
+                production) NEXT_STAGE="verify-production-release" ;;
+                stage) NEXT_STAGE="stage" ;;
                 *)
-                  fail_safe "Unknown channel: $CHANNEL"
+                  record_error "Unknown ENVIRONMENT '${ENVIRONMENT:-}' (expected stage or production)"
+                  exit 1
                   ;;
               esac
+              write_result "environment" "${ENVIRONMENT}"
 
-              if [[ -z "$COL_PROD" || "$COL_PROD" == "null" ]]; then
-                fail_safe "Column '${CHANNEL^} Prod' not found -- add it to the Smartsheet first"
+              # Deterministic Release resolution + Snapshot/Release fetch
+              if [[ -z "${release_id}" ]]; then
+                releases_list_json=""
+                if ! run_capture "List Releases" 60 releases_list_json 'kubectl get release -o json --request-timeout=15s'; then
+                  record_error "Failed to list Release CRs for snapshot ${snapshot_id}"
+                  exit 1
+                fi
+                release_id=$(jq -r --arg s "${snapshot_id}" --arg rp "${RELEASEPLAN_ID}" \
+                  '[.items[]? | select(.spec.snapshot == $s and .spec.releasePlan == $rp)] | sort_by(.metadata.creationTimestamp) | last | .metadata.name // empty' \
+                  <<< "${releases_list_json}" 2>/dev/null || true)
+                if [[ -z "${release_id}" || "${release_id}" == "null" || ! "${release_id}" =~ ${K8S_NAME_RE} ]]; then
+                  record_error "No matching Release CR found for snapshot=${snapshot_id} releasePlan=${RELEASEPLAN_ID}"
+                  exit 1
+                fi
               fi
-              if [[ -z "$COL_DATE" || "$COL_DATE" == "null" ]]; then
-                fail_safe "Column '${CHANNEL^} Prod Date' not found -- add it to the Smartsheet first"
+
+              export K8S_SNAPSHOT_ID="${snapshot_id}" K8S_RELEASE_ID="${release_id}"
+              snapshot_data=""
+              if ! run_capture "Fetch Snapshot" 60 snapshot_data 'kubectl get snapshot -o json --request-timeout=15s -- "$K8S_SNAPSHOT_ID"'; then
+                record_error "Failed to fetch Snapshot ${snapshot_id}"
+                exit 1
               fi
-              echo "Column IDs discovered"
-
-              SHEET_DATA=$(smartsheet_api_call "GET" "/sheets/${SHEET_ID}" "") \
-                || fail_safe "Failed to fetch sheet data"
-
-              VERSION_ROW_ID=$(echo "$SHEET_DATA" | jq -r --arg v "$VERSION" --argjson c "$COL_NAME" \
-                '[.rows[]? | select(.parentId == null) |
-                 select(.cells[]? | select(.columnId == $c and .value == $v))] | first | .id // empty')
-
-              if [[ -z "$VERSION_ROW_ID" || "$VERSION_ROW_ID" == "null" ]]; then
-                fail_safe "Version row '$VERSION' not found in build sheet"
+              release_data=""
+              if ! run_capture "Fetch Release" 60 release_data 'kubectl get release -o json --request-timeout=15s -- "$K8S_RELEASE_ID"'; then
+                record_error "Failed to fetch Release ${release_id}"
+                exit 1
               fi
-              echo "Found L0 version row: $VERSION_ROW_ID"
 
-              APP_ROW_ID=$(echo "$SHEET_DATA" | jq -r --arg app "hco-bundle-registry" --argjson c "$COL_NAME" --argjson pid "$VERSION_ROW_ID" \
-                '[.rows[]? | select(.parentId == $pid) |
-                 select(.cells[]? | select(.columnId == $c and .value == $app))] | first | .id // empty')
-
-              if [[ -z "$APP_ROW_ID" || "$APP_ROW_ID" == "null" ]]; then
-                fail_safe "Application row 'hco-bundle-registry' not found under '$VERSION'"
+              rel_spec_snap=$(jq -r '.spec.snapshot // ""' <<< "${release_data}" 2>/dev/null || true)
+              rel_spec_rp=$(jq -r '.spec.releasePlan // ""' <<< "${release_data}" 2>/dev/null || true)
+              if [[ "${rel_spec_snap}" != "${snapshot_id}" || "${rel_spec_rp}" != "${RELEASEPLAN_ID}" ]]; then
+                record_error "Release ${release_id} spec mismatch (snapshot=${rel_spec_snap:-empty} vs ${snapshot_id}; releasePlan=${rel_spec_rp:-empty} vs ${RELEASEPLAN_ID})"
+                exit 1
               fi
-              echo "Found L1 application row: $APP_ROW_ID"
 
-              COMPONENT_ROW_ID=$(echo "$SHEET_DATA" | jq -r \
-                --arg bid "$BUNDLE_ID_VALUE" \
-                --argjson cb "$COL_BUNDLEID" \
-                --argjson pid "$APP_ROW_ID" \
-                '[.rows[]? | select(.parentId == $pid) |
-                 select(.cells[]? | select(.columnId == $cb and .value == $bid))] | first | .id // empty')
+              # Write K8S_NAME_RE-validated application, component, and release-name BEFORE ManagedPipelineProcessed gate
+              app_name=$(jq -r '.spec.application // "unknown"' <<< "${snapshot_data}" 2>/dev/null || echo "unknown")
+              comp_name=$(jq -r '.spec.components[0].name // "unknown"' <<< "${snapshot_data}" 2>/dev/null || echo "unknown")
+              [[ -z "${app_name}" || "${app_name}" == "null" || ! "${app_name}" =~ ${K8S_NAME_RE} ]] && app_name="unknown"
+              [[ -z "${comp_name}" || "${comp_name}" == "null" || ! "${comp_name}" =~ ${K8S_NAME_RE} ]] && comp_name="unknown"
+              write_result "application" "${app_name}"
+              write_result "component" "${comp_name}"
+              write_result "release-name" "${release_id}"
 
-              if [[ -z "$COMPONENT_ROW_ID" || "$COMPONENT_ROW_ID" == "null" ]]; then
-                fail_safe "No build row with BundleID '$BUNDLE_ID_VALUE' found under hco-bundle-registry"
+              cnv_version_raw="${CNV_VERSION}"
+              from_index="registry-proxy.engineering.redhat.com/rh-osbs/iib-pub-pending:${cnv_version_raw}"
+              fbc_fragment=$(jq -r '.spec.components[0].containerImage // ""' <<< "${snapshot_data}" 2>/dev/null || true)
+              git_commit=$(jq -r '.spec.components[0].source.git.revision // ""' <<< "${snapshot_data}" 2>/dev/null || true)
+              git_repo_raw=$(jq -r '.spec.components[0].source.git.url // ""' <<< "${snapshot_data}" 2>/dev/null || true)
+              git_repo=""
+              if [[ -n "${git_repo_raw}" && "${git_repo_raw}" != "null" ]]; then
+                git_repo="${git_repo_raw%.git}.git"
               fi
-              echo "Found L2 component row: $COMPONENT_ROW_ID (BundleID: $BUNDLE_ID_VALUE)"
 
-              TIMESTAMP=$(date -Iseconds)
-              UPDATE_DATA=$(jq -n \
-                --argjson rid "$COMPONENT_ROW_ID" \
-                --argjson cp "$COL_PROD" \
-                --argjson cd "$COL_DATE" \
-                --arg date "$TIMESTAMP" \
-                '[{id: $rid, cells: [
-                  {columnId: $cp, value: true},
-                  {columnId: $cd, value: $date}
-                ]}]')
+              GIT_REPO_SCHEME_RE='^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$'
+              GIT_SHA_RE='^[0-9a-f]{40}$'
+              BUNDLE_VER_RE='^v[0-9]+\.[0-9]+\.[0-9]+(\.rhel[0-9]+-[0-9]+|-rhel[0-9]+\.[0-9]+|-[0-9]+)$'
+              CHANNEL_RE='^(candidate|stable|dev-preview|nightly)$'
+              IMAGE_SHA_RE='^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+@sha256:[0-9a-f]{64}$'
+              BUNDLE_URL_RE='^(https://[^[:space:]]+|[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+(:[A-Za-z0-9._-]+|@sha256:[0-9a-f]{64}))$'
 
-              smartsheet_api_call "PUT" "/sheets/${SHEET_ID}/rows" "$UPDATE_DATA" >/dev/null \
-                || fail_safe "Failed to update Smartsheet row"
+              released_status=$(jq -r '(.status.conditions // [])[] | select(.type == "ManagedPipelineProcessed") | .status' <<< "${release_data}" 2>/dev/null | head -n 1 || true)
 
-              echo ""
-              echo "╔═════════════════════════════════════════"
-              echo "║ FBC Prod Release marked in Smartsheet"
-              echo "║ Version:  $VERSION"
-              echo "║ Bundle:   $HCO_BUNDLE_VERSION"
-              echo "║ Channel:  $CHANNEL"
-              echo "║ Column:   ${CHANNEL^} Prod = true"
-              echo "╚═════════════════════════════════════════"
+              # ManagedPipelineProcessed != True -> error-first closure + J8-fenced Smartsheet Failed update
+              if [[ "${released_status}" != "True" ]]; then
+                write_result "release-failed" "release-failed"
+                managed_err=$(jq -r '
+                  if ((.status.managedPipelineAttempts // []) | length) > 0 then
+                    (.status.managedPipelineAttempts[-1]) as $a |
+                    "Managed release failed: " + ($a.failureReason // "UnknownReason")
+                    + (if ($a.lastTask // "") != "" then " in " + $a.lastTask else "" end)
+                    + (if ($a.lastStep // "") != "" then "/" + $a.lastStep else "" end)
+                    + (if ($a.pipelineRun // "") != "" then " (" + $a.pipelineRun + ")" else "" end)
+                  else
+                    ((.status.conditions // []) | map(select(.type == "ManagedPipelineProcessed")) | first) as $c |
+                    "Managed release failed: " + (($c.reason // "Unknown") + ": " + ($c.message // "ManagedPipelineProcessed != True"))
+                  end
+                ' <<< "${release_data}" 2>/dev/null || echo "Managed release failed (ManagedPipelineProcessed=${released_status:-missing})")
+                record_error "${managed_err}"
+
+                fbc_loaded="false"
+                fbc_valid_bundle="false"
+                if load_fbc_updated_image "best-effort"; then
+                  fbc_loaded="true"
+                  if is_all_dummy_bundle; then
+                    record_warn "Managed release failed on catalog-only dummy rebuild -- skipping Smartsheet update"
+                  elif [[ "${channel}" =~ ${CHANNEL_RE} && "${hco_bundle_version}" =~ ${BUNDLE_VER_RE} && "${hco_bundle_version}" =~ ^(v[0-9]+\.[0-9]+)\. ]]; then
+                    fbc_valid_bundle="true"
+                    write_result "channel" "${channel}"
+                    write_result "hco-bundle-version" "${hco_bundle_version}"
+                  else
+                    record_warn "Invalid channel or hco-bundle-version in updated_image.yaml during managed failure"
+                  fi
+                fi
+
+                # --- BEGIN TRANSITIONAL SMARTSHEET (J8: VMER-53 / VMER-1822) ---
+                if [[ "${fbc_loaded}" == "true" ]] && is_all_dummy_bundle; then
+                  SMARTSHEET_STATUS="skipped-dummy"
+                elif [[ "${fbc_valid_bundle}" != "true" ]]; then
+                  SMARTSHEET_STATUS="warn-invalid-input"
+                else
+                  _xt="false"
+                  [[ $- == *x* ]] && _xt="true"
+                  { set +x; } 2>/dev/null
+                  missing_sm="false"
+                  if [[ -z "${SMARTSHEET_TOKEN:+x}" || -z "${SMARTSHEET_TOKEN:-}" || -z "${SHEET_ID:+x}" || -z "${SHEET_ID:-}" ]]; then
+                    missing_sm="true"
+                  fi
+                  if [[ "${_xt}" == "true" ]]; then
+                    set -x
+                  fi
+                  if [[ "${missing_sm}" == "true" ]]; then
+                    record_warn "smartsheets secret not configured -- skipping Failed status update"
+                    SMARTSHEET_STATUS="warn-missing-secret"
+                  else
+                    remaining_step=$(( STEP_DEADLINE - $(date +%s) - 10 ))
+                    if (( remaining_step < 5 )); then
+                      record_warn "Insufficient step budget (${remaining_step}s) for Smartsheet Failed update"
+                      SMARTSHEET_STATUS="warn-timeout-budget"
+                    else
+                      cur_sm_budget="${SMARTSHEET_BUDGET_SECS:-90}"
+                      SMARTSHEET_BUDGET_SECS=$(( remaining_step < cur_sm_budget ? remaining_step : cur_sm_budget ))
+                      SMARTSHEET_STATUS="warn-unexpected"
+                      if ! smartsheet_update_release_status "failed" "${ENVIRONMENT}" "${hco_bundle_version}" "${PIPELINERUN_NAME}" "${channel}" false; then
+                        record_warn "Smartsheet Failed update did not complete (status=${SMARTSHEET_STATUS})"
+                      fi
+                    fi
+                  fi
+                fi
+                # --- END TRANSITIONAL SMARTSHEET (J8: VMER-53 / VMER-1822) ---
+                exit 1
+              fi
+
+              # ManagedPipelineProcessed == True
+              index_image=$(jq -r --arg ver "${cnv_version_raw}" \
+                '[(.status.artifacts? | objects | .index_image? | objects | .[$ver]? | objects | .index_image?), (.status.artifacts? | objects | .index_image? | objects | .index_image?), (.status.artifacts? | objects | .components? | arrays | .[0]? | objects | .index_image?)] | map(select(type == "string" and length > 0)) | first // ""' \
+                <<< "${release_data}" 2>/dev/null) || index_image=""
+
+              if ! load_fbc_updated_image "strict"; then
+                exit 1
+              fi
+
+              # Strict all-4 'dummy' catalog-only skip (evaluated BEFORE index_image & github_token gates)
+              if is_all_dummy_bundle; then
+                echo ""
+                echo "╔═════════════════════════════════════════════════════════════"
+                echo "║ WARN: Catalog-only rebuild detected"
+                echo "║ All 4 updated_image.yaml fields are 'dummy' -- skipping"
+                echo "╚═════════════════════════════════════════════════════════════"
+                record_warn "Catalog-only rebuild detected (all 4 updated_image.yaml fields are 'dummy') -- skipping payload & Smartsheet"
+                write_result "skip-reason" "dummy-bundle"
+                SMARTSHEET_STATUS="skipped-dummy"
+                FINAL_EXIT_CODE=0
+                exit 0
+              fi
+
+              # Strict metadata validation for real bundle releases
+              if [[ "${channel}" == "dummy" || "${image_sha}" == "dummy" || "${hco_bundle_version}" == "dummy" || "${hco_bundle_url}" == "dummy" ]]; then
+                record_error "Partial dummy values in ${cnv_version_raw}/updated_image.yaml are invalid"
+                exit 1
+              fi
+              if [[ -z "${channel}" || "${channel}" == "null" || -z "${image_sha}" || "${image_sha}" == "null" || \
+                    -z "${hco_bundle_version}" || "${hco_bundle_version}" == "null" || -z "${hco_bundle_url}" || "${hco_bundle_url}" == "null" ]]; then
+                record_error "Empty or null field in ${cnv_version_raw}/updated_image.yaml"
+                exit 1
+              fi
+              if [[ ! "${channel}" =~ ${CHANNEL_RE} ]]; then
+                record_error "Unsupported channel '${channel}' in ${cnv_version_raw}/updated_image.yaml"
+                exit 1
+              fi
+              if [[ "${image_sha}" == *$'\n'* || ! "${image_sha}" =~ ${IMAGE_SHA_RE} ]]; then
+                record_error "Bundle image_sha lacks anchored registry/repo@sha256: digest in ${cnv_version_raw}/updated_image.yaml"
+                exit 1
+              fi
+              if [[ "${hco_bundle_url}" == *$'\n'* || ! "${hco_bundle_url}" =~ ${BUNDLE_URL_RE} ]]; then
+                record_error "Invalid hco-bundle-url in ${cnv_version_raw}/updated_image.yaml (expected https:// URL or OCI ref)"
+                exit 1
+              fi
+              if [[ ! "${hco_bundle_version}" =~ ${BUNDLE_VER_RE} ]]; then
+                record_error "Malformed hco-bundle-version '${hco_bundle_version}'"
+                exit 1
+              fi
+              if [[ -z "${fbc_fragment}" || "${fbc_fragment}" == "null" || "${fbc_fragment}" == *$'\n'* ]]; then
+                record_error "Snapshot fbc_fragment containerImage is empty or invalid"
+                exit 1
+              fi
+
+              write_result "channel" "${channel}"
+              write_result "hco-bundle-version" "${hco_bundle_version}"
+
+              # Sole strict index_image scalar gate
+              if [[ -z "${index_image}" || "${index_image}" == "null" || "${index_image}" == *$'\n'* ]]; then
+                record_error "Release index_image artifact is missing or non-scalar for ${cnv_version_raw}"
+                exit 1
+              fi
+
+              payload_version="${cnv_version_raw}"
+              if [[ "${hco_bundle_version}" =~ ^(v[0-9]+\.99)\. ]]; then
+                payload_version="${BASH_REMATCH[1]}"
+              fi
+              image_base="${image_sha%%@*}"
+              hco_bundle_registry_by_tag="${image_base}:${hco_bundle_version}"
+              save_folder="${payload_version//./-}/lanes/${channel}/${NEXT_STAGE}"
+
+              # Ephemeral GIT_ASKPASS setup (post-dummy)
+              _xt="false"
+              [[ $- == *x* ]] && _xt="true"
+              { set +x; } 2>/dev/null
+              if [[ -z "${github_token:+x}" || -z "${github_token:-}" ]]; then
+                if [[ "${_xt}" == "true" ]]; then set -x; fi
+                record_error "github_token missing from cnv-ci-release-token"
+                exit 1
+              fi
+              ASKPASS_SCRIPT=$(mktemp)
+              chmod 700 "${ASKPASS_SCRIPT}"
+              cat <<'EOF' > "${ASKPASS_SCRIPT}"
+              #!/usr/bin/env bash
+              printf '%s\n' "${github_token}"
+              EOF
+              export GIT_ASKPASS="${ASKPASS_SCRIPT}"
+              export GIT_TERMINAL_PROMPT=0
+              if [[ "${_xt}" == "true" ]]; then
+                set -x
+              fi
+
+              git_author_name="${github_username:-}"
+              if [[ -z "${git_author_name}" ]]; then
+                git_author_name="fbc-post-release"
+                record_warn "github_username unset; using fallback author fbc-post-release"
+              fi
+
+              gitpayloaddir=$(mktemp -d)
+              export GIT_PAYLOAD_DIR="${gitpayloaddir}"
+              if ! exec_action "Clone cnv-fbc-payloads-new" 120 'cd "$GIT_PAYLOAD_DIR" && git clone https://x-access-token@github.com/openshift-cnv/cnv-fbc-payloads-new.git'; then
+                record_error "Failed to clone cnv-fbc-payloads-new"
+                exit 1
+              fi
+              cd "${gitpayloaddir}/cnv-fbc-payloads-new"
+              git config user.name "${git_author_name}"
+              git config user.email "no-reply@redhat.com"
+              base_sha=$(git rev-parse HEAD)
+
+              MAX_RETRIES=5
+              pushed="false"
+              push_attempts=0
+              for (( attempt = 1; attempt <= MAX_RETRIES; attempt++ )); do
+                rem_push=$(( STEP_DEADLINE - $(date +%s) ))
+                if (( rem_push < 15 )); then
+                  record_error "git push failed after ${push_attempts} attempts (insufficient headroom ${rem_push}s)"
+                  exit 1
+                fi
+                if (( attempt > 1 )); then
+                  sleep $(( RANDOM % 5 + 2 ))
+                  rem_push=$(( STEP_DEADLINE - $(date +%s) ))
+                  if (( rem_push < 15 )); then
+                    record_error "git push failed after ${push_attempts} attempts (insufficient headroom ${rem_push}s)"
+                    exit 1
+                  fi
+                  if ! exec_action "Sync payload main (attempt ${attempt})" 45 'git fetch origin main && git reset --hard origin/main'; then
+                    record_warn "Failed to sync origin/main before push retry ${attempt}; continuing to remaining attempts"
+                    continue
+                  fi
+                fi
+
+                if ! guard_lane_version; then
+                  exit 1
+                fi
+
+                if ! write_payload_yaml; then
+                  record_error "Failed to render ${save_folder}/payload.yaml"
+                  exit 1
+                fi
+
+                git add "${save_folder}/payload.yaml"
+                if git diff --cached --quiet; then
+                  record_warn "Payload already up to date -- skipping git push"
+                  FINAL_EXIT_CODE=0
+                  exit 0
+                fi
+
+                git commit -m "Update payload ${hco_bundle_version}"
+                push_attempts=$(( push_attempts + 1 ))
+                if exec_action "Push payload (attempt ${attempt})" 45 'git push origin main'; then
+                  echo "Push succeeded on attempt ${attempt}"
+                  pushed="true"
+                  break
+                fi
+                record_warn "git push rejected (attempt ${attempt}/${MAX_RETRIES})"
+              done
+
+              if [[ "${pushed}" != "true" ]]; then
+                record_error "git push failed after ${push_attempts} attempts"
+                exit 1
+              fi
+
+              FINAL_EXIT_CODE=0
+              exit 0
+          - name: update-smartsheet
+            image: quay.io/konflux-ci/release-service-utils@sha256:d9c43a6cae7e5531652feeddf28f88505492a907e2ec1092a622ad99bde5a415
+            timeout: "3m"
+            onError: continue
+            volumeMounts:
+              - name: shared-data
+                mountPath: /var/shared
+            env:
+              - name: ENVIRONMENT
+                value: "$(params.ENVIRONMENT)"
+              - name: DEBUG
+                value: "$(params.DEBUG)"
+              - name: PIPELINERUN_NAME
+                value: "$(context.pipelineRun.name)"
+              - name: SMARTSHEET_TOKEN
+                valueFrom:
+                  secretKeyRef:
+                    name: smartsheets
+                    key: token
+                    optional: true
+              - name: SHEET_ID
+                valueFrom:
+                  secretKeyRef:
+                    name: smartsheets
+                    key: SheetId
+                    optional: true
+            script: |
+              #!/usr/bin/env bash
+
+              # ============================================================
+              # EXECUTION LAYER - Fail-safe Smartsheet updater (J8: VMER-53 / VMER-1822)
+              # ============================================================
+              SCRIPT_START=$(date +%s)
+              STEP_DEADLINE=$(( SCRIPT_START + ${SMARTSHEET_STEP_BUDGET_SECS:-170} ))
+              TEKTON_RESULTS_DIR="${TEKTON_RESULTS_DIR:-/tekton/results}"
+              SHARED_DIR="${SHARED_DIR:-/var/shared}"
+              declare -a ACTION_LOG=()
+              declare -a WARN_LOG=()
+              declare -a ERROR_LOG=()
+              FINAL_EXIT_CODE=0
+              SMARTSHEET_STATUS=""
+
+              write_result() {
+                local name="$1" val="${2:-}"
+                mkdir -p "${TEKTON_RESULTS_DIR}"
+                val=$(printf '%s' "${val}" | tr -d ',\r\n')
+                printf '%s' "${val}" > "${TEKTON_RESULTS_DIR}/${name}"
+              }
+
+              record_warn() {
+                local _xt="false"
+                [[ $- == *x* ]] && _xt="true"
+                { set +x; } 2>/dev/null
+                local msg="$*"
+                if [[ -n "${SMARTSHEET_TOKEN:+x}" && -n "${SMARTSHEET_TOKEN}" ]]; then
+                  msg="${msg//"${SMARTSHEET_TOKEN}"/[REDACTED]}"
+                fi
+                if [[ -n "${SHEET_ID:+x}" && -n "${SHEET_ID}" ]]; then
+                  msg="${msg//"${SHEET_ID}"/[REDACTED]}"
+                fi
+                msg=$(printf '%s' "${msg}" | tr '\r\n' '  ')
+                echo "WARN: ${msg}"
+                WARN_LOG+=("${msg}")
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+              }
+
+              execution_summary() {
+                local script_exit_code=$?
+                { set +x; } 2>/dev/null
+                local effective_exit="${FINAL_EXIT_CODE:-$script_exit_code}"
+                if [[ -n "${SMARTSHEET_STATUS:-}" ]]; then
+                  write_result "smartsheet-status" "${SMARTSHEET_STATUS}"
+                fi
+
+                local script_end total_duration
+                script_end=$(date +%s)
+                total_duration=$(( script_end - SCRIPT_START ))
+                echo ""
+                echo "╔═════════════════════════════════════════════════════════════"
+                echo "║ EXECUTION SUMMARY - step-update-smartsheet"
+                echo "║ Total Duration: ${total_duration}s"
+                echo "║ Final Exit Code: ${effective_exit}"
+                echo "╠═════════════════════════════════════════════════════════════"
+                local ok_count=0 fail_count=0 timeout_count=0 entry status action details
+                for entry in "${ACTION_LOG[@]}"; do
+                  status=$(printf '%s' "${entry}" | cut -d'|' -f1)
+                  action=$(printf '%s' "${entry}" | cut -d'|' -f2)
+                  details=$(printf '%s' "${entry}" | cut -d'|' -f3-)
+                  case "${status}" in
+                    OK) ok_count=$((ok_count + 1)); echo "║ ✓ ${action} (${details})" ;;
+                    FAILED) fail_count=$((fail_count + 1)); echo "║ ✗ ${action} (${details})" ;;
+                    TIMEOUT) timeout_count=$((timeout_count + 1)); echo "║ ⏱ ${action} (${details})" ;;
+                  esac
+                done
+                echo "╠═════════════════════════════════════════════════════════════"
+                echo "║ OK: ${ok_count} | FAILED: ${fail_count} | TIMEOUT: ${timeout_count}"
+                echo "╚═════════════════════════════════════════════════════════════"
+
+                if [[ "${#WARN_LOG[@]}" -gt 0 ]]; then
+                  local warn_block="=== WARNINGS (count=${#WARN_LOG[@]}) ==="$'\n'
+                  local idx_w=0 total_w="${#WARN_LOG[@]}" san_w line_w
+                  for (( idx_w = 0; idx_w < total_w; idx_w++ )); do
+                    san_w=$(printf '%s' "${WARN_LOG[$idx_w]}" | LC_ALL=C tr -cd '\11\40-\176')
+                    line_w="WARN: ${san_w:0:140}"$'\n'
+                    if (( ${#warn_block} + ${#line_w} + 30 > 580 )); then
+                      warn_block+="... $(( total_w - idx_w )) more warnings"$'\n'
+                      break
+                    fi
+                    warn_block+="${line_w}"
+                  done
+                  printf '%s' "${warn_block}" | LC_ALL=C tr -cd '\11\12\40-\176'
+                fi
+                exit "${effective_exit}"
+              }
+
+              trap execution_summary EXIT
+
+              if [[ "${DEBUG:-false}" == "true" ]]; then
+                set -x
+              fi
+
+              set -eo pipefail
+
+              # Single-writer skip guard (preserves skipped-dummy from step-get-info)
+              SKIP_REASON="none"
+              if [[ -f "${TEKTON_RESULTS_DIR}/skip-reason" ]]; then
+                SKIP_REASON=$(cat "${TEKTON_RESULTS_DIR}/skip-reason")
+              fi
+              if [[ "${SKIP_REASON}" != "none" ]]; then
+                record_warn "Skipping Smartsheet update because skip-reason=${SKIP_REASON}"
+                ACTION_LOG+=("OK|Skip Smartsheet (${SKIP_REASON})|exit=0|0s")
+                exit 0
+              fi
+
+              # Post-guard sentinel against SIGKILL / uncaught abort
+              SMARTSHEET_STATUS="warn-unexpected"
+              printf 'warn-unexpected' > "${TEKTON_RESULTS_DIR}/smartsheet-status"
+
+              if [[ ! -f "${SHARED_DIR}/smartsheet-lib.sh" ]]; then
+                record_warn "Shared library ${SHARED_DIR}/smartsheet-lib.sh not found"
+                ACTION_LOG+=("FAILED|Load smartsheet-lib.sh|exit=1|0s")
+                exit 0
+              fi
+              # shellcheck disable=SC1091
+              source "${SHARED_DIR}/smartsheet-lib.sh"
+
+              CHANNEL=""
+              HCO_BUNDLE_VERSION=""
+              [[ -f "${TEKTON_RESULTS_DIR}/channel" ]] && CHANNEL=$(cat "${TEKTON_RESULTS_DIR}/channel")
+              [[ -f "${TEKTON_RESULTS_DIR}/hco-bundle-version" ]] && HCO_BUNDLE_VERSION=$(cat "${TEKTON_RESULTS_DIR}/hco-bundle-version")
+
+              _xt="false"
+              [[ $- == *x* ]] && _xt="true"
+              { set +x; } 2>/dev/null
+              missing_sm="false"
+              if [[ -z "${SMARTSHEET_TOKEN:+x}" || -z "${SMARTSHEET_TOKEN:-}" || -z "${SHEET_ID:+x}" || -z "${SHEET_ID:-}" ]]; then
+                missing_sm="true"
+              fi
+              if [[ "${_xt}" == "true" ]]; then
+                set -x
+              fi
+              if [[ "${missing_sm}" == "true" ]]; then
+                SMARTSHEET_STATUS="warn-missing-secret"
+                record_warn "smartsheets secret not configured (missing token or SheetId)"
+                ACTION_LOG+=("FAILED|Validate smartsheets secret|exit=1|0s")
+                exit 0
+              fi
+
+              CHANNEL_RE='^(candidate|stable|dev-preview|nightly)$'
+              BUNDLE_VER_RE='^v[0-9]+\.[0-9]+\.[0-9]+(\.rhel[0-9]+-[0-9]+|-rhel[0-9]+\.[0-9]+|-[0-9]+)$'
+              if [[ ( "${ENVIRONMENT:-}" != "stage" && "${ENVIRONMENT:-}" != "production" ) || \
+                    ! "${CHANNEL}" =~ ${CHANNEL_RE} || \
+                    ! "${HCO_BUNDLE_VERSION}" =~ ${BUNDLE_VER_RE} || \
+                    ! "${HCO_BUNDLE_VERSION}" =~ ^(v[0-9]+\.[0-9]+)\. ]]; then
+                SMARTSHEET_STATUS="warn-invalid-input"
+                record_warn "Invalid Smartsheet inputs (env=${ENVIRONMENT:-}, channel=${CHANNEL}, bundle=${HCO_BUNDLE_VERSION})"
+                ACTION_LOG+=("FAILED|Validate Smartsheet inputs|exit=1|0s")
+                exit 0
+              fi
+
+              remaining_step=$(( STEP_DEADLINE - $(date +%s) - 10 ))
+              if (( remaining_step < 5 )); then
+                SMARTSHEET_STATUS="warn-timeout-budget"
+                record_warn "Insufficient step budget (${remaining_step}s) for Smartsheet update"
+                ACTION_LOG+=("TIMEOUT|Check Smartsheet budget|exit=124|0s")
+                exit 0
+              fi
+
+              cur_sm_budget="${SMARTSHEET_BUDGET_SECS:-90}"
+              SMARTSHEET_BUDGET_SECS=$(( remaining_step < cur_sm_budget ? remaining_step : cur_sm_budget ))
+
+              include_prod_cols="false"
+              if [[ "${ENVIRONMENT}" == "production" && ( "${CHANNEL}" == "candidate" || "${CHANNEL}" == "stable" ) ]]; then
+                include_prod_cols="true"
+              fi
+
+              SMARTSHEET_STATUS="warn-unexpected"
+              if ! smartsheet_update_release_status "succeeded" "${ENVIRONMENT}" "${HCO_BUNDLE_VERSION}" "${PIPELINERUN_NAME}" "${CHANNEL}" "${include_prod_cols}"; then
+                record_warn "Smartsheet update failed (status=${SMARTSHEET_STATUS})"
+                ACTION_LOG+=("FAILED|Update Smartsheet (${ENVIRONMENT})|exit=1|0s")
+                exit 0
+              fi
+
+              ACTION_LOG+=("OK|Update Smartsheet (${ENVIRONMENT})|exit=0|0s")
+              exit 0
   finally:
     - name: notify-datadog
       timeout: "5m"
@@ -381,51 +1504,28 @@ spec:
         - name: namespace
           value: $(context.pipelineRun.namespace)
         - name: tags
-          value: "application:$(tasks.get-info.results.application),component:$(tasks.get-info.results.component),hco_bundle_version:$(tasks.get-info.results.hco-bundle-version),cnv_version:$(params.cnv_version),environment:$(params.environment),channel:$(tasks.get-info.results.channel),release_name:$(tasks.get-info.results.release-name),release_failed:$(tasks.get-info.results.release-failed),snapshot:$(params.snapshot)"
+          value: "application:$(tasks.get-info.results.application),component:$(tasks.get-info.results.component),hco_bundle_version:$(tasks.get-info.results.hco-bundle-version),cnv_version:$(params.cnv_version),environment:$(params.environment),channel:$(tasks.get-info.results.channel),release_name:$(tasks.get-info.results.release-name),release_failed:$(tasks.get-info.results.release-failed),skip_reason:$(tasks.get-info.results.skip-reason),smartsheet_status:$(tasks.get-info.results.smartsheet-status),snapshot:$(params.snapshot)"
       taskRef:
         resolver: git
         params:
           - name: url
             value: "https://github.com/openshift-cnv/tekton-tasks.git"
           - name: revision
-            value: 4570fc6bdd4d0c3d9f872d94a22ba0bd92cf75ec
+            value: b9392e9cbb31fd9d9ed87296d6d92881311410a7
           - name: pathInRepo
             value: datadog/send-datadog-notification.yaml
 
     - name: slack-webhook-notification
-      timeout: "1m"
+      timeout: "3m"
       when:
         - input: $(tasks.status)
           operator: in
           values: ["Failed"]
-        - input: $(tasks.get-info.results.release-failed)
-          operator: notin
-          values: ["release-failed"]
-      params:
-        - name: APPLICATION
-          value: "$(tasks.get-info.results.application)"
-        - name: COMPONENT
-          value: "$(tasks.get-info.results.component)"
-        - name: RELEASE_NAME
-          value: "$(tasks.get-info.results.release-name)"
       taskSpec:
-        params:
-          - name: APPLICATION
-            type: string
-          - name: COMPONENT
-            type: string
-          - name: RELEASE_NAME
-            type: string
         steps:
           - name: send-notification
-            image: quay.io/konflux-ci/release-service-utils@sha256:dd7fa6a8d8ade6fbc3ad30d974bb72cdefbdf7fd6a9eafa19c09d0146ece67c1
+            image: quay.io/konflux-ci/release-service-utils@sha256:d9c43a6cae7e5531652feeddf28f88505492a907e2ec1092a622ad99bde5a415
             env:
-              - name: WEBHOOK_URL
-                valueFrom:
-                  secretKeyRef:
-                    name: slack-cnv-ci-release
-                    key: cnv-ci-release
-                    optional: true
               - name: PIPELINE_NAME
                 value: "fbc-post-release"
               - name: PIPELINERUN_NAME
@@ -438,46 +1538,306 @@ spec:
                 value: "$(params.environment)"
               - name: SNAPSHOT
                 value: "$(params.snapshot)"
-              - name: APPLICATION
-                value: "$(params.APPLICATION)"
-              - name: COMPONENT
-                value: "$(params.COMPONENT)"
-              - name: RELEASE_NAME
-                value: "$(params.RELEASE_NAME)"
+              - name: RELEASE
+                value: "$(params.release)"
+              - name: RELEASEPLAN_ID
+                value: "$(params.releaseplan_id)"
+              - name: DEBUG
+                value: "$(params.debug)"
+              - name: WEBHOOK_URL
+                valueFrom:
+                  secretKeyRef:
+                    name: slack-cnv-ci-release
+                    key: cnv-ci-release
+                    optional: true
             script: |
               #!/usr/bin/env bash
+
+              # ============================================================
+              # EXECUTION LAYER - Fail-safe Slack notifier
+              # ============================================================
+              SCRIPT_START=$(date +%s)
+              declare -a ACTION_LOG=()
+              declare -a WARN_LOG=()
+              declare -a ERROR_LOG=()
+              FINAL_EXIT_CODE=0
+
+              record_warn() {
+                local _xt="false"
+                [[ $- == *x* ]] && _xt="true"
+                { set +x; } 2>/dev/null
+                local msg="$*"
+                if [[ -n "${WEBHOOK_URL:+x}" && -n "${WEBHOOK_URL}" ]]; then
+                  msg="${msg//"${WEBHOOK_URL}"/[REDACTED]}"
+                fi
+                msg=$(printf '%s' "${msg}" | tr '\r\n' '  ')
+                echo "WARN: ${msg}"
+                WARN_LOG+=("${msg}")
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+              }
+
+              escape_mrkdwn() {
+                printf '%s' "${1:-}" | tr '\r\n' '  ' | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+              }
+
+              K8S_NS_NAME_RE='^([a-z0-9]([-a-z0-9]*[a-z0-9])?/)?[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+              K8S_NAME_RE='^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+
+              normalize_k8s_name() {
+                local v="${1:-}"
+                if [[ -z "${v}" || "${v}" == "null" || ! "${v}" =~ ${K8S_NAME_RE} ]]; then
+                  printf 'unknown'
+                else
+                  printf '%s' "${v}"
+                fi
+              }
+
+              execution_summary() {
+                local script_exit_code=$?
+                { set +x; } 2>/dev/null
+                local effective_exit="${FINAL_EXIT_CODE:-$script_exit_code}"
+                local script_end total_duration
+                script_end=$(date +%s)
+                total_duration=$(( script_end - SCRIPT_START ))
+                echo ""
+                echo "╔═════════════════════════════════════════════════════════════"
+                echo "║ EXECUTION SUMMARY - slack-webhook-notification"
+                echo "║ Total Duration: ${total_duration}s"
+                echo "║ Final Exit Code: ${effective_exit}"
+                echo "╠═════════════════════════════════════════════════════════════"
+                local ok_count=0 fail_count=0 timeout_count=0 entry status action details
+                for entry in "${ACTION_LOG[@]}"; do
+                  status=$(printf '%s' "${entry}" | cut -d'|' -f1)
+                  action=$(printf '%s' "${entry}" | cut -d'|' -f2)
+                  details=$(printf '%s' "${entry}" | cut -d'|' -f3-)
+                  case "${status}" in
+                    OK) ok_count=$((ok_count + 1)); echo "║ ✓ ${action} (${details})" ;;
+                    FAILED) fail_count=$((fail_count + 1)); echo "║ ✗ ${action} (${details})" ;;
+                    TIMEOUT) timeout_count=$((timeout_count + 1)); echo "║ ⏱ ${action} (${details})" ;;
+                  esac
+                done
+                echo "╠═════════════════════════════════════════════════════════════"
+                echo "║ OK: ${ok_count} | FAILED: ${fail_count} | TIMEOUT: ${timeout_count}"
+                echo "╚═════════════════════════════════════════════════════════════"
+
+                if [[ "${#WARN_LOG[@]}" -gt 0 ]]; then
+                  local warn_block="=== WARNINGS (count=${#WARN_LOG[@]}) ==="$'\n'
+                  local idx_w=0 total_w="${#WARN_LOG[@]}" san_w line_w
+                  for (( idx_w = 0; idx_w < total_w; idx_w++ )); do
+                    san_w=$(printf '%s' "${WARN_LOG[$idx_w]}" | LC_ALL=C tr -cd '\11\40-\176')
+                    line_w="WARN: ${san_w:0:140}"$'\n'
+                    if (( ${#warn_block} + ${#line_w} + 30 > 580 )); then
+                      warn_block+="... $(( total_w - idx_w )) more warnings"$'\n'
+                      break
+                    fi
+                    warn_block+="${line_w}"
+                  done
+                  printf '%s' "${warn_block}" | LC_ALL=C tr -cd '\11\12\40-\176'
+                fi
+                exit "${effective_exit}"
+              }
+
+              trap execution_summary EXIT
+
+              if [[ "${DEBUG:-false}" == "true" ]]; then
+                set -x
+              fi
+
               set -uo pipefail
 
-              if [[ -z "${WEBHOOK_URL:-}" ]]; then
-                echo "WARN: slack-cnv-ci-release secret not found — skipping notification"
+              _xt="false"
+              [[ $- == *x* ]] && _xt="true"
+              { set +x; } 2>/dev/null
+              if [[ -z "${WEBHOOK_URL:+x}" || -z "${WEBHOOK_URL:-}" ]]; then
+                if [[ "${_xt}" == "true" ]]; then set -x; fi
+                record_warn "slack-cnv-ci-release secret not found -- skipping notification"
+                ACTION_LOG+=("OK|Skip missing Slack secret|exit=0|0s")
                 exit 0
               fi
-
-              KONFLUX_UI_BASE="https://konflux-ui.apps.stone-prd-rh01.pg1f.p1.openshiftapps.com"
-              if [[ "$APPLICATION" != "unknown" ]]; then
-                KONFLUX_URL="${KONFLUX_UI_BASE}/ns/${PIPELINERUN_NS}/applications/${APPLICATION}/pipelineruns/${PIPELINERUN_NAME}"
-                if [[ "$RELEASE_NAME" != "unknown" ]]; then
-                  KONFLUX_URL="${KONFLUX_URL}?releaseName=${RELEASE_NAME}"
-                fi
-              else
-                KONFLUX_URL="${KONFLUX_UI_BASE}/ns/${PIPELINERUN_NS}/pipelineruns"
+              if [[ "${_xt}" == "true" ]]; then
+                set -x
               fi
 
-              PAYLOAD=$(jq -n \
-                --arg pipeline "$PIPELINE_NAME" \
-                --arg run "$PIPELINERUN_NAME" \
-                --arg ns "$PIPELINERUN_NS" \
-                --arg version "$CNV_VERSION" \
-                --arg env "$ENVIRONMENT" \
-                --arg snap "$SNAPSHOT" \
-                --arg app "$APPLICATION" \
-                --arg comp "$COMPONENT" \
-                --arg rel "$RELEASE_NAME" \
-                --arg url "$KONFLUX_URL" \
-                '{text: (":x: *" + $pipeline + "* failed!\n"
+              PIPELINERUN_NS="${PIPELINERUN_NS:-unknown}"
+              PIPELINERUN_NAME="${PIPELINERUN_NAME:-unknown}"
+              PIPELINE_NAME="${PIPELINE_NAME:-fbc-post-release}"
+              CNV_VERSION="${CNV_VERSION:-unknown}"
+              ENVIRONMENT="${ENVIRONMENT:-unknown}"
+              SNAPSHOT="${SNAPSHOT:-}"
+              RELEASE="${RELEASE:-}"
+              RELEASEPLAN_ID="${RELEASEPLAN_ID:-}"
+
+              TASKRUN_JSON=""
+              if [[ "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} && -n "${PIPELINERUN_NAME}" ]]; then
+                TASKRUN_JSON=$(kubectl get taskrun -n "${PIPELINERUN_NS}" \
+                  -l "tekton.dev/pipelineRun=${PIPELINERUN_NAME},tekton.dev/pipelineTask=get-info" \
+                  -o json --request-timeout=10s 2>/dev/null) || TASKRUN_JSON=""
+              fi
+
+              tr_result() {
+                local key="$1" default_val="${2:-}"
+                if [[ -z "${TASKRUN_JSON}" ]]; then
+                  printf '%s' "${default_val}"
+                  return 0
+                fi
+                local val=""
+                val=$(jq -r --arg k "${key}" '
+                  ((.items // []) | sort_by(.metadata.creationTimestamp) | last) as $tr |
+                  if $tr == null then ""
+                  else (($tr.status.results // $tr.status.taskResults // []) | map(select(.name == $k)) | first | .value // "")
+                  end
+                ' <<< "${TASKRUN_JSON}" 2>/dev/null || true)
+                if [[ -n "${val}" ]]; then
+                  printf '%s' "${val}"
+                else
+                  printf '%s' "${default_val}"
+                fi
+              }
+
+              APPLICATION=$(normalize_k8s_name "$(tr_result "application" "unknown")")
+              COMPONENT=$(normalize_k8s_name "$(tr_result "component" "unknown")")
+              RELEASE_NAME=$(normalize_k8s_name "$(tr_result "release-name" "unknown")")
+              CHANNEL=$(tr_result "channel" "unknown")
+              BUNDLE_VERSION=$(tr_result "hco-bundle-version" "unknown")
+              RELEASE_FAILED=$(tr_result "release-failed" "release-not-failed")
+              ERROR_SUMMARY=$(tr_result "error-summary" "")
+
+              # Hardened hybrid Snapshot + Release fallback for pre-script / timeout / OOM / RBAC failures
+              if [[ "${APPLICATION}" == "unknown" || -z "${ERROR_SUMMARY}" ]]; then
+                tr_cond_msg=""
+                if [[ -n "${TASKRUN_JSON}" ]]; then
+                  tr_cond_msg=$(jq -r '
+                    ((.items // []) | sort_by(.metadata.creationTimestamp) | last) as $tr |
+                    if $tr == null then ""
+                    else (($tr.status.conditions // []) | map(select(.type == "Succeeded")) | first | .message // "")
+                    end
+                  ' <<< "${TASKRUN_JSON}" 2>/dev/null || true)
+                fi
+
+                snapshot_name=""
+                if [[ -n "${SNAPSHOT}" && "${SNAPSHOT}" =~ ${K8S_NS_NAME_RE} ]]; then
+                  snapshot_name="${SNAPSHOT##*/}"
+                  [[ "${snapshot_name}" =~ ${K8S_NAME_RE} ]] || snapshot_name=""
+                fi
+                release_name_arg=""
+                if [[ -n "${RELEASE}" && "${RELEASE}" =~ ${K8S_NS_NAME_RE} ]]; then
+                  release_name_arg="${RELEASE##*/}"
+                  [[ "${release_name_arg}" =~ ${K8S_NAME_RE} ]] || release_name_arg=""
+                fi
+
+                if [[ -n "${snapshot_name}" && "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} ]]; then
+                  snap_json=$(kubectl get snapshot -n "${PIPELINERUN_NS}" -o json --request-timeout=10s -- "${snapshot_name}" 2>/dev/null) || snap_json=""
+                  if [[ -n "${snap_json}" ]]; then
+                    if [[ "${APPLICATION}" == "unknown" ]]; then
+                      APPLICATION=$(normalize_k8s_name "$(jq -r '.spec.application // "unknown"' <<< "${snap_json}" 2>/dev/null || echo "unknown")")
+                    fi
+                    if [[ "${COMPONENT}" == "unknown" ]]; then
+                      COMPONENT=$(normalize_k8s_name "$(jq -r '.spec.components[0].name // "unknown"' <<< "${snap_json}" 2>/dev/null || echo "unknown")")
+                    fi
+                  fi
+                fi
+
+                rel_json=""
+                if [[ -n "${release_name_arg}" && "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} ]]; then
+                  rel_json=$(kubectl get release -n "${PIPELINERUN_NS}" -o json --request-timeout=10s -- "${release_name_arg}" 2>/dev/null) || rel_json=""
+                elif [[ -n "${snapshot_name}" && -n "${RELEASEPLAN_ID}" && "${RELEASEPLAN_ID}" =~ ${K8S_NAME_RE} && "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} ]]; then
+                  rel_list=$(kubectl get release -n "${PIPELINERUN_NS}" -o json --request-timeout=10s 2>/dev/null) || rel_list=""
+                  if [[ -n "${rel_list}" ]]; then
+                    rel_json=$(jq -c --arg s "${snapshot_name}" --arg rp "${RELEASEPLAN_ID}" \
+                      '[.items[]? | select(.spec.snapshot == $s and .spec.releasePlan == $rp)] | sort_by(.metadata.creationTimestamp) | last // empty' \
+                      <<< "${rel_list}" 2>/dev/null || true)
+                  fi
+                fi
+
+                if [[ -n "${rel_json}" ]]; then
+                  if [[ "${RELEASE_NAME}" == "unknown" ]]; then
+                    RELEASE_NAME=$(normalize_k8s_name "$(jq -r '.metadata.name // "unknown"' <<< "${rel_json}" 2>/dev/null || echo "unknown")")
+                  fi
+                  rel_mp_status=$(jq -r '(.status.conditions // [])[] | select(.type == "ManagedPipelineProcessed") | .status' <<< "${rel_json}" 2>/dev/null | head -n 1 || true)
+                  if [[ -n "${rel_mp_status}" && "${rel_mp_status}" != "True" ]]; then
+                    RELEASE_FAILED="release-failed"
+                    if [[ -z "${ERROR_SUMMARY}" ]]; then
+                      ERROR_SUMMARY=$(jq -r '
+                        if ((.status.managedPipelineAttempts // []) | length) > 0 then
+                          (.status.managedPipelineAttempts[-1]) as $a |
+                          "Managed release failed: " + ($a.failureReason // "UnknownReason")
+                          + (if ($a.lastTask // "") != "" then " in " + $a.lastTask else "" end)
+                          + (if ($a.lastStep // "") != "" then "/" + $a.lastStep else "" end)
+                          + (if ($a.pipelineRun // "") != "" then " (" + $a.pipelineRun + ")" else "" end)
+                        else
+                          ((.status.conditions // []) | map(select(.type == "ManagedPipelineProcessed")) | first | .message // "")
+                        end
+                      ' <<< "${rel_json}" 2>/dev/null || true)
+                    fi
+                  fi
+                fi
+
+                if [[ -z "${ERROR_SUMMARY}" && -n "${tr_cond_msg}" ]]; then
+                  ERROR_SUMMARY="${tr_cond_msg}"
+                fi
+                if [[ -z "${ERROR_SUMMARY}" ]]; then
+                  ERROR_SUMMARY="Reason unavailable (TaskRun results empty or CRs pruned)"
+                fi
+              fi
+
+              ERROR_SUMMARY=$(printf '%s' "${ERROR_SUMMARY}" | tr '\r\n' '  ')
+              ERROR_SUMMARY="${ERROR_SUMMARY:0:185}"
+
+              KONFLUX_UI_BASE="https://konflux-ui.apps.stone-prd-rh01.pg1f.p1.openshiftapps.com"
+              if [[ "${APPLICATION}" != "unknown" && "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} && "${PIPELINERUN_NAME}" =~ ${K8S_NAME_RE} ]]; then
+                KONFLUX_URL="${KONFLUX_UI_BASE}/ns/${PIPELINERUN_NS}/applications/${APPLICATION}/pipelineruns/${PIPELINERUN_NAME}"
+                if [[ "${RELEASE_NAME}" != "unknown" ]]; then
+                  KONFLUX_URL="${KONFLUX_URL}?releaseName=${RELEASE_NAME}"
+                fi
+              elif [[ "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} ]]; then
+                KONFLUX_URL="${KONFLUX_UI_BASE}/ns/${PIPELINERUN_NS}/pipelineruns"
+              else
+                KONFLUX_URL="${KONFLUX_UI_BASE}"
+              fi
+
+              SAFE_PIPELINE_NAME=$(escape_mrkdwn "${PIPELINE_NAME}")
+              if [[ "${RELEASE_FAILED}" == "release-failed" ]]; then
+                FAILURE_HEADER=":x: *Konflux Managed Release (${SAFE_PIPELINE_NAME})* failed!"
+              else
+                FAILURE_HEADER=":x: *${SAFE_PIPELINE_NAME}* failed!"
+              fi
+
+              SAFE_RUN=$(escape_mrkdwn "${PIPELINERUN_NAME}")
+              SAFE_NS=$(escape_mrkdwn "${PIPELINERUN_NS}")
+              SAFE_VERSION=$(escape_mrkdwn "${CNV_VERSION}")
+              SAFE_ENV=$(escape_mrkdwn "${ENVIRONMENT}")
+              SAFE_SNAP=$(escape_mrkdwn "${SNAPSHOT:-unknown}")
+              SAFE_APP=$(escape_mrkdwn "${APPLICATION}")
+              SAFE_COMP=$(escape_mrkdwn "${COMPONENT}")
+              SAFE_REL=$(escape_mrkdwn "${RELEASE_NAME}")
+              SAFE_BUNDLE=$(escape_mrkdwn "${BUNDLE_VERSION}")
+              SAFE_CHAN=$(escape_mrkdwn "${CHANNEL}")
+              SAFE_REASON=$(escape_mrkdwn "${ERROR_SUMMARY}")
+              SAFE_URL=$(escape_mrkdwn "${KONFLUX_URL}")
+
+              PAYLOAD=$(jq -cn \
+                --arg hdr "${FAILURE_HEADER}" \
+                --arg run "${SAFE_RUN}" \
+                --arg ns "${SAFE_NS}" \
+                --arg version "${SAFE_VERSION}" \
+                --arg env "${SAFE_ENV}" \
+                --arg snap "${SAFE_SNAP}" \
+                --arg app "${SAFE_APP}" \
+                --arg comp "${SAFE_COMP}" \
+                --arg rel "${SAFE_REL}" \
+                --arg bundle "${SAFE_BUNDLE}" \
+                --arg chan "${SAFE_CHAN}" \
+                --arg reason "${SAFE_REASON}" \
+                --arg url "${SAFE_URL}" \
+                '{text: ($hdr + "\n"
                   + "*Application:* " + $app + "\n"
                   + "*Component:* " + $comp + "\n"
                   + "*Release:* " + $rel + "\n"
+                  + "*Bundle:* " + $bundle + "\n"
+                  + "*Channel:* " + $chan + "\n"
+                  + "*Reason:* " + $reason + "\n"
                   + "*PipelineRun:* " + $run + "\n"
                   + "*Namespace:* " + $ns + "\n"
                   + "*CNV Version:* " + $version + "\n"
@@ -487,21 +1847,39 @@ spec:
                   + "cc <@U07H968M7E2> <@U05105F0P3J> <@U0B2VSFH9GW> <@U0B2T349UN4>")}')
 
               MAX_RETRIES=3
-              for attempt in $(seq 1 $MAX_RETRIES); do
-                HTTP_CODE=$(curl -sf --max-time 10 -o /dev/null -w "%{http_code}" -X POST \
+              sent="false"
+              for attempt in $(seq 1 "${MAX_RETRIES}"); do
+                _xt="false"
+                [[ $- == *x* ]] && _xt="true"
+                { set +x; } 2>/dev/null
+                err_f=$(mktemp)
+                HTTP_CODE=$(curl -sS --max-time 10 -o /dev/null -w "%{http_code}" -X POST \
                   -H "Content-Type: application/json" \
-                  -d "$PAYLOAD" "$WEBHOOK_URL") || HTTP_CODE="000"
-
-                if [[ "$HTTP_CODE" == "200" ]]; then
-                  echo "Slack notification sent successfully"
-                  exit 0
+                  -d "${PAYLOAD}" "${WEBHOOK_URL}" 2>"${err_f}") || HTTP_CODE="000"
+                curl_err=$(tr '\r\n' '  ' < "${err_f}" 2>/dev/null || true)
+                rm -f "${err_f}"
+                if [[ -n "${WEBHOOK_URL:+x}" && -n "${WEBHOOK_URL}" ]]; then
+                  curl_err="${curl_err//"${WEBHOOK_URL}"/[REDACTED]}"
+                fi
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
                 fi
 
-                echo "WARN: Slack webhook returned HTTP $HTTP_CODE (attempt ${attempt}/${MAX_RETRIES})"
-                if [[ "$attempt" -lt "$MAX_RETRIES" ]]; then
-                  sleep 2
+                if [[ "${HTTP_CODE}" == "200" ]]; then
+                  ACTION_LOG+=("OK|Send Slack notification|exit=0|0s")
+                  echo "Slack notification sent successfully"
+                  sent="true"
+                  break
+                fi
+
+                record_warn "Slack webhook returned HTTP ${HTTP_CODE} (attempt ${attempt}/${MAX_RETRIES}) ${curl_err}"
+                if [[ "${attempt}" -lt "${MAX_RETRIES}" ]]; then
+                  sleep $(( (1 << attempt) + RANDOM % 3 ))
                 fi
               done
 
-              echo "WARN: Slack notification failed after ${MAX_RETRIES} attempts"
+              if [[ "${sent}" != "true" ]]; then
+                ACTION_LOG+=("FAILED|Send Slack notification|exit=1|0s")
+                record_warn "Slack notification failed after ${MAX_RETRIES} attempts"
+              fi
               exit 0

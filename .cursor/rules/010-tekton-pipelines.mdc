@@ -7,32 +7,32 @@ alwaysApply: true
 
 ## Repository Overview
 
-This repository contains Tekton pipelines and tasks for OpenShift Virtualization CI/CD workflows. All pipelines follow the **Resilient Execution Layer** pattern for observability and debugging.
+This repository contains Tekton pipelines and tasks for OpenShift Virtualization CI/CD workflows. All pipelines follow the **Resilient Execution Layer** pattern for observability, bounded timeouts, and closed-loop failure reporting.
 
 ## Key Patterns
 
-### Resilient Execution Layer
+### Resilient Execution Layer & Exit Modes
 
 Every pipeline step MUST include:
 
-1. **Execution Layer Header** - Initialize tracking at script start:
+1. **Execution Layer Header** -- Choose the explicit exit mode for the step:
+   - **Fail-fast default (`FINAL_EXIT_CODE=""`)** for standard steps so uncaught `set -eo pipefail` failures propagate via `exit "${FINAL_EXIT_CODE:-$script_exit_code}"`, setting `FINAL_EXIT_CODE=0` only at clean completion (`FINAL_EXIT_CODE=1` on handled errors).
+   - **Fail-safe reporting mode (`FINAL_EXIT_CODE=0`)** strictly for the four non-fatal reporting steps (`fbc/fbc-post-release.yaml` `update-smartsheet` and `finally.slack-webhook-notification`, `fbc/report-fbc-build-status.yaml`, and `datadog/send-datadog-notification.yaml`).
+
 ```bash
 SCRIPT_START=$(date +%s)
-declare -a ACTION_LOG=()
-FINAL_EXIT_CODE=0
+STEP_DEADLINE=$(( SCRIPT_START + ${STEP_BUDGET_SECS:-510} ))
+declare -a ACTION_LOG=() WARN_LOG=() ERROR_LOG=()
+FINAL_EXIT_CODE=""
 ```
 
-2. **exec_action() wrapper** - Wrap external commands with timeouts and structured logging:
-```bash
-exec_action "Action name" <timeout_secs> "<command>"
-```
+2. **Parameter & Secret Binding via `env:` (`VMER-1060`, `CR-H2`)** -- Bind Tekton parameters and context values via step `env:` blocks (`DEBUG: "$(params.debug)"`), place all `optional: true` `secretKeyRef` entries strictly **after** all `value:` entries so kubelet `$(VAR)` expansion evaluates only declared parameters, and enable xtrace with `if [[ "${DEBUG:-false}" == "true" ]]; then set -x; fi`.
 
-3. **execution_summary() trap** - Guarantee summary output on ANY exit:
-```bash
-trap execution_summary EXIT
-```
+3. **`exec_action()` & `run_capture()` wrappers** -- Wrap side-effecting commands in `exec_action` (single-quoted `$cmd` with exported variables, zero credentials in `CMD: $cmd`) and structured JSON/YAML queries in `run_capture` (`timeout bash -c` isolating stdout/stderr and routing failure diagnostics via `record_warn`, passing `--request-timeout=15s` on `kubectl` calls). Integer `timeout_secs` arguments clamp to `STEP_DEADLINE`.
 
-4. **Fail-fast run logic** - Keep `set -eo pipefail` for business logic after the execution layer.
+4. **Non-masking `execution_summary()` & `on_err()` traps** -- Capture `local script_exit_code=$?` (and `local rc=$?` in `on_err`) on line 1 **before** `{ set +x; } 2>/dev/null`, print the Unicode `EXECUTION SUMMARY` box, and end stdout with the error-first pure-ASCII `=== WARNINGS (count=N) ===` / `=== ERRORS (exit=N) ===` tail (`err_block` `<=380`B + `warn_budget=$(( 580 - ${#err_block} ))`, filtered via `LC_ALL=C tr -cd '\11\12\40-\176'`, `<600`B inside Datadog's `1500`B tail window).
+
+5. **Fail-fast business logic** -- Keep `set -eo pipefail` (without `set -E`) after traps, and chain `|| return 1` on every command inside multi-statement helpers called via `if ! helper_fn`.
 
 ### Timeout Guidelines
 
@@ -40,101 +40,44 @@ trap execution_summary EXIT
 |-------------|---------------------|
 | kubectl/oc API calls | 60s |
 | git clone | 120s |
-| git pull/push | 60s |
-| helm pull | 120s |
-| helm push | 120s |
+| git fetch/push | 45s-60s |
+| Smartsheet API (`SMARTSHEET_DEADLINE`) | 90s shared budget (`--max-time` <=25s) |
+| helm pull/push | 120s |
 | helm lint/package | 30s |
-| Registry login | 30s |
-| Validation checks | 30s |
+| Registry login / validation | 30s |
 
-### Validation Requirements
+### Git Sync & Credential Patterns
 
-Before executing any command, validate:
-- Required parameters are not empty
-- Environment variables (tokens, credentials) exist
-- Files exist before reading them
-- JSON/YAML is valid before parsing
+- **Git HTTPS Auth**: Create an ephemeral mode-`700` `GIT_ASKPASS` script under `_xt` xtrace suppression (`export GIT_ASKPASS GIT_TERMINAL_PROMPT=0`) and clone `https://x-access-token@github.com/<org>/<repo>.git` with repo-local `git config user.*`.
+- **Idempotent Retry Loop**: On push contention, sleep with jitter (`$(( RANDOM % 5 + 2 ))`), run `git fetch origin main && git reset --hard origin/main`, regenerate payload deterministically, check `git diff --cached --quiet` for clean no-op reruns, and retry up to 5 attempts while `STEP_DEADLINE` headroom `>= 15s`.
+- **Registry Auth (Quay OCI)**: Mount `.dockerconfigjson` via `volumeMounts`, extract credentials via `jq`, and run `helm registry login` inline under xtrace suppression.
+- **Image Pinning**: Pin every step container image by immutable `@sha256:` digest.
 
-### Output Formatting
+### Cross-Step Data Sharing & Physical Limits
 
-Use box-drawing characters for structured output:
-- `┌─────` Action start
-- `│` Output prefix  
-- `├─────` Status separator
-- `└─────` Action end
-- `╔═════` Summary header
-- `║` Summary lines
-- `╚═════` Summary footer
-
-### Credential Patterns
-
-#### Registry Auth (Quay OCI)
-
-For steps that pull/push OCI artifacts (Helm charts, images):
-1. Mount the docker config secret as a **volume** (provides `.dockerconfigjson` file)
-2. Extract username/password via `jq` from the mounted file
-3. Run `helm registry login <host>` **inline** (not through `exec_action`) -- passwords cannot be safely piped through `bash -c`
-4. A single `helm registry login quay.io` covers ALL quay.io repos the robot has access to
-
-#### Secret Injection
-
-- Use `envFrom` for tokens needed as env vars (e.g., `GITLAB_TOKEN`)
-- Use `volumeMounts` for structured credentials (e.g., `.dockerconfigjson`)
-- Never hardcode credentials in pipeline YAML
-
-### Helm OCI Chart Lifecycle
-
-When pipelines produce Helm charts via OCI:
-
-1. **Pull** a skeleton (template) chart from OCI registry
-2. **Hydrate** Chart.yaml fields (name, version, appVersion) from build metadata
-3. **Hydrate** values.yaml with runtime configuration
-4. **Lint** the hydrated chart (`helm lint .`)
-5. **Package** (`helm package .`) -- filename is `{Chart.yaml name}-{Chart.yaml version}.tgz`
-6. **Push** to target OCI registry (`helm push <file> oci://<registry>`)
-
-`helm package` derives the .tgz filename from `Chart.yaml`, not from shell variables. Always verify `PACKAGE_FILE` matches what `helm package` actually produces.
-
-### Cross-Step Data Sharing
-
-Steps within the same Tekton task share `/tekton/results/`:
-- Step N writes: `echo -n "$VALUE" > /tekton/results/<name>`
-- Step N+1 reads: `cat /tekton/results/<name>`
-- Size limit: ~4KB per result, ~12KB total. Monitor for large JSON payloads.
+- **Tekton Results (`/tekton/results/`) & `4096B` Termination Message**: Initialize all declared results upfront before any error exit; Kubernetes caps each step container's `/dev/termination-log` at `4096` bytes across emitted results (`<200` chars for `error-summary`).
+- **Step Script Packing (`place-scripts` & `MAX_ARG_STRLEN`)**: Tekton's `place-scripts` init container base64-encodes inline `script:` blocks into shell `argv` subject to Linux `MAX_ARG_STRLEN` (`128` KiB / `131072`B); keep combined task raw step scripts `< 65536`B.
+- **Shared Volume (`/var/shared`)**: Use a task-local `shared-data` (`emptyDir: {}`) volume for shared shell libraries (such as transitional `J8`-fenced `/var/shared/smartsheet-lib.sh` written via quoted `cat <<'LIB'`).
 
 ## File Structure
 
 ```
 tekton-tasks/
-├── pipelines/          # Full pipeline definitions
-│   └── *.yaml
-├── fbc/                # FBC-specific tasks
-│   └── *.yaml
+├── Docs/               # Architecture & pre-refactor inventories
+├── pipelines/          # Bundle release pipelines (*.yaml)
+├── fbc/                # FBC post-release & build status tasks (*.yaml)
+├── datadog/            # Shared Datadog notification task (*.yaml)
+├── tests/              # Offline 4-layer ATDD test suites (*.sh, lib/*)
+├── AGENTS.md           # Repository architecture & operational runbook
 └── README.md
 ```
 
-## Pipeline Parameters
+## Testing & Pre-Merge Validation
 
-Always include a `debug` parameter for verbose output:
-```yaml
-- name: debug
-  type: string
-  default: "false"
-  description: Enable debug mode with verbose output (set -x)
-```
-
-## Testing Changes
-
-Before committing:
-1. Validate YAML syntax: `python3 -c "import yaml; yaml.safe_load(open('file.yaml'))"`
-2. Validate bash syntax: Extract script and run `bash -n script.sh`
-3. Test in a non-production namespace first
+1. **Offline YAML & `bash -n` gate**: Parse all YAML documents with `yaml.safe_load_all` and run `bash -n` on every extracted `script:` block across `spec.tasks`, `spec.finally`, and `spec.steps`.
+2. **Offline test suite**: Execute `for t in tests/*.sh; do bash -n "$t" && FBC_SKIP_SIBLING_SUITES=1 bash "$t"; done`.
+3. **Cluster pre-merge validation**: Validate in a non-production namespace first when available; on Konflux tenant namespaces where tenant RBAC permits `pipelineruns.tekton.dev create` (`cnv-fbc-tenant`), run server-side webhook validation using a `PipelineRun` wrapping `spec.pipelineSpec` and `spec.taskRunTemplate.serviceAccountName` via `oc create --dry-run=server -n cnv-fbc-tenant -f -`, followed by safe-to-fail feature-branch canary runs.
 
 ## Commit Messages
 
-Format: `<type>(<scope>): <description>`
-
-Examples:
-- `feat(pipeline): add new release automation step`
-- `fix(update-bundle): handle empty snapshot gracefully`
-- `refactor(pipeline): improve error handling and observability`
+Format: `<type>(<scope>): <description>` with `Generated-by: AI` trailer on AI-authored commits.

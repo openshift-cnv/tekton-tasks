@@ -27,10 +27,10 @@
 #    by fbc-post-release.yaml on release failure or Succeeded retry self-healing via canonical bundle-derived
 #    vX.Y L0 lookup and `| last` exact BundleID match, zero fallback).
 # 7. [Security]: finally.notify-datadog (onError: continue) is pinned to b9392e9cbb31fd9d9ed87296d6d92881311410a7
-#    (v1.1, VMER-2649, where PARAM_TAGS env: and kctl() _xt xtrace suppression are active; keep 0 debug params;
-#    VMER-2555 tracks pipelines/update-bundle.yaml:885). Bind all Tekton params/context via env: (0 envFrom),
-#    place all optional: true secretKeyRef entries strictly AFTER all value: entries to prevent kubelet
-#    $(VAR) secret expansion, and guard secrets with GIT_ASKPASS, _xt, and quoted "${tok}" redaction.
+#    (v1.1, VMER-2649, where PARAM_TAGS env: and kctl() _xt xtrace suppression are active; keep 0 debug params).
+#    Bind all Tekton params/context via env: (0 envFrom), place all optional: true secretKeyRef entries strictly
+#    AFTER all value: entries to prevent kubelet $(VAR) secret expansion, and guard secrets with GIT_ASKPASS,
+#    _xt, and quoted "${tok}" redaction.
 ---
 apiVersion: tekton.dev/v1
 kind: Pipeline

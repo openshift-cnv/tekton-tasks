@@ -312,10 +312,10 @@ PYEOF
   assert_eq "T-13.4a zero --dry-run=client in .cursor/rules & .cursor/skills" "" "${dryrun_hits}"
 
   if grep -q 'VMER-2555' "${REPO_ROOT}/.cursor/rules/030-update-bundle-pipeline.mdc" && \
-     grep -q 'update-bundle.yaml:212-221' "${REPO_ROOT}/.cursor/rules/030-update-bundle-pipeline.mdc"; then
-    pass "T-13.4b 030-update-bundle-pipeline.mdc tracks VMER-2555 & update-bundle.yaml:212-221"
+     grep -q 'update-bundle.yaml:220-229' "${REPO_ROOT}/.cursor/rules/030-update-bundle-pipeline.mdc"; then
+    pass "T-13.4b 030-update-bundle-pipeline.mdc tracks VMER-2555 & update-bundle.yaml:220-229"
   else
-    fail "T-13.4b 030-update-bundle-pipeline.mdc missing VMER-2555 or update-bundle.yaml:212-221"
+    fail "T-13.4b 030-update-bundle-pipeline.mdc missing VMER-2555 or update-bundle.yaml:220-229"
   fi
 
   local docs_check=""

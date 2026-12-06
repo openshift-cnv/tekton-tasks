@@ -28,7 +28,7 @@ FINAL_EXIT_CODE=""
 
 2. **Parameter & Secret Binding via `env:` (`VMER-1060`, `CR-H2`)** -- Bind Tekton parameters and context values via step `env:` blocks (`DEBUG: "$(params.debug)"`), place all `optional: true` `secretKeyRef` entries strictly **after** all `value:` entries so kubelet `$(VAR)` expansion evaluates only declared parameters, and enable xtrace with `if [[ "${DEBUG:-false}" == "true" ]]; then set -x; fi`.
 
-3. **`exec_action()` & `run_capture()` wrappers** -- Wrap side-effecting commands in `exec_action` (single-quoted `$cmd` with exported variables, zero credentials in `CMD: $cmd`) and structured JSON/YAML queries in `run_capture` (`timeout bash -c` isolating stdout/stderr and routing failure diagnostics via `record_warn`, passing `--request-timeout=15s` on `kubectl` calls). Integer `timeout_secs` arguments clamp to `STEP_DEADLINE`.
+3. **`exec_action()` & `run_capture()` wrappers** -- Wrap side-effecting commands in `exec_action` (single-quoted `$cmd` with exported variables, zero credentials in `CMD: $cmd`) and structured JSON/YAML queries in `run_capture` (`timeout bash -c` isolating stdout/stderr and routing failure diagnostics via `record_warn`). Bound bare in-cluster `kubectl` calls via outer OS `timeout` or `run_capture` `timeout_secs` (`15`-`30`s) and NEVER pass `--request-timeout` without `--server` (`kubectl v1.27.2` in `release-service-utils` hits `kubernetes/kubernetes#118361` and bypasses `InClusterConfig`, falling back to `http://localhost:8080`). Integer `timeout_secs` arguments clamp to `STEP_DEADLINE`.
 
 4. **Non-masking `execution_summary()` & `on_err()` traps** -- Capture `local script_exit_code=$?` (and `local rc=$?` in `on_err`) on line 1 **before** `{ set +x; } 2>/dev/null`, print the Unicode `EXECUTION SUMMARY` box, and end stdout with the error-first pure-ASCII `=== WARNINGS (count=N) ===` / `=== ERRORS (exit=N) ===` tail (`err_block` `<=380`B + `warn_budget=$(( 580 - ${#err_block} ))`, filtered via `LC_ALL=C tr -cd '\11\12\40-\176'`, `<600`B inside Datadog's `1500`B tail window).
 
@@ -38,7 +38,7 @@ FINAL_EXIT_CODE=""
 
 | Command Type | Recommended Timeout |
 |-------------|---------------------|
-| kubectl/oc API calls | 60s |
+| kubectl/oc API calls | 15s-30s via outer OS `timeout` / `run_capture` (never `--request-timeout` on bare in-cluster `kubectl`) |
 | git clone | 120s |
 | git fetch/push | 45s-60s |
 | Smartsheet API (`SMARTSHEET_DEADLINE`) | 90s shared budget (`--max-time` <=25s) |

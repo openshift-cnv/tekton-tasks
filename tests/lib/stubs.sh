@@ -72,6 +72,8 @@ pos = []
 out_fmt = "json"
 seen_double_dash = False
 flag_error = ""
+req_timeout = None
+has_server = False
 logged_args = []
 i = 0
 while i < len(args):
@@ -97,11 +99,57 @@ while i < len(args):
             flag_error = f"error: flag {a.split('=', 1)[0]} requires a non-empty value"
         i += 1
         continue
-    if a in ("--sort-by", "--request-timeout", "--server", "--certificate-authority", "--kubeconfig"):
+    if a == "--request-timeout":
+        logged_args.append(a)
+        if i + 1 >= len(args) or not args[i + 1].strip() or args[i + 1] == "--":
+            flag_error = "error: flag --request-timeout requires a non-empty value"
+            if i + 1 < len(args) and args[i + 1] != "--":
+                logged_args.append(args[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        req_timeout = args[i + 1]
+        logged_args.append(args[i + 1])
+        i += 2
+        continue
+    if a.startswith("--request-timeout="):
+        logged_args.append(a)
+        val = a.split("=", 1)[1]
+        if not val.strip():
+            flag_error = "error: flag --request-timeout requires a non-empty value"
+        else:
+            req_timeout = val
+        i += 1
+        continue
+    if a == "--server":
+        logged_args.append(a)
+        if i + 1 >= len(args) or not args[i + 1].strip() or args[i + 1] == "--":
+            flag_error = "error: flag --server requires a non-empty value"
+            if i + 1 < len(args) and args[i + 1] != "--":
+                logged_args.append(args[i + 1])
+                i += 2
+            else:
+                i += 1
+            continue
+        has_server = True
+        logged_args.append(args[i + 1])
+        i += 2
+        continue
+    if a.startswith("--server="):
+        logged_args.append(a)
+        val = a.split("=", 1)[1]
+        if not val.strip():
+            flag_error = "error: flag --server requires a non-empty value"
+        else:
+            has_server = True
+        i += 1
+        continue
+    if a in ("--sort-by", "--certificate-authority", "--kubeconfig"):
         logged_args.extend(args[i:i + 2])
         i += 2
         continue
-    if a.startswith(("--sort-by=", "--request-timeout=", "--server=", "--certificate-authority=", "--kubeconfig=")):
+    if a.startswith(("--sort-by=", "--certificate-authority=", "--kubeconfig=")):
         logged_args.append(a)
         i += 1
         continue
@@ -137,6 +185,13 @@ with open(os.path.join(sandbox, "kubectl-calls.jsonl"), "a", encoding="utf-8") a
 
 if flag_error:
     sys.stderr.write(flag_error + "\n")
+    sys.exit(1)
+
+if req_timeout is not None and req_timeout != "0" and not has_server:
+    sys.stderr.write(
+        f"E1206 11:36:15.217141      70 memcache.go:265] couldn't get current server API group list: "
+        f'Get "http://localhost:8080/api?timeout={req_timeout}": dial tcp [::1]:8080: connect: connection refused\n'
+    )
     sys.exit(1)
 
 if os.environ.get("MOCK_KUBECTL_ALL_FAIL") == "1":

@@ -128,3 +128,67 @@ PYEOF
     fail "${desc} (${check_out})"
   fi
 }
+
+assert_kubectl_calls_no_bare_rto() {
+  local desc="$1" jsonl_path="$2" expected_count="${3:-}"
+  if [[ ! -f "${jsonl_path}" ]]; then
+    fail "${desc} (missing ${jsonl_path})"
+    return
+  fi
+  local check_out=""
+  if check_out=$(python3 - "${jsonl_path}" "${expected_count}" <<'PYEOF'
+import json, sys
+
+rows = [json.loads(l) for l in open(sys.argv[1], encoding="utf-8") if l.strip()]
+exp_str = sys.argv[2]
+errs = []
+if exp_str:
+    exp_n = int(exp_str)
+    if len(rows) != exp_n:
+        errs.append(f"expected {exp_n} kubectl calls, got {len(rows)}")
+elif not rows:
+    errs.append("expected >=1 kubectl calls, got 0")
+
+for idx, r in enumerate(rows):
+    args = r.get("args") or []
+    pre_dd = args[:args.index("--")] if "--" in args else args
+    rto_vals = []
+    has_srv = False
+    i = 0
+    while i < len(pre_dd):
+        a = pre_dd[i]
+        if a == "--request-timeout":
+            val = pre_dd[i + 1] if i + 1 < len(pre_dd) else ""
+            rto_vals.append(val)
+            i += 2
+            continue
+        if a.startswith("--request-timeout="):
+            rto_vals.append(a.split("=", 1)[1])
+            i += 1
+            continue
+        if a == "--server":
+            if i + 1 < len(pre_dd) and pre_dd[i + 1].strip():
+                has_srv = True
+            i += 2
+            continue
+        if a.startswith("--server="):
+            if a.split("=", 1)[1].strip():
+                has_srv = True
+            i += 1
+            continue
+        i += 1
+    bad_vals = [v for v in rto_vals if v != "0" and not has_srv]
+    if bad_vals:
+        errs.append(f"call[{idx}] {r.get('pos')} passed bare --request-timeout={bad_vals!r}: {args}")
+
+if errs:
+    print("; ".join(errs))
+    sys.exit(1)
+print(f"{len(rows)} call(s) omit bare non-zero --request-timeout")
+PYEOF
+  ); then
+    pass "${desc} (${check_out})"
+  else
+    fail "${desc}: ${check_out}"
+  fi
+}

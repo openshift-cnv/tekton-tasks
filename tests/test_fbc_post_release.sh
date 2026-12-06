@@ -45,6 +45,8 @@ source "${LIB_DIR}/driver.sh"
 source "${LIB_DIR}/scenarios_acceptance.sh"
 # shellcheck source=tests/lib/scenarios_resilience.sh
 source "${LIB_DIR}/scenarios_resilience.sh"
+# shellcheck source=tests/lib/scenarios_smartsheet_and_traps.sh
+source "${LIB_DIR}/scenarios_smartsheet_and_traps.sh"
 # shellcheck source=tests/lib/scenarios_static_and_fallbacks.sh
 source "${LIB_DIR}/scenarios_static_and_fallbacks.sh"
 

@@ -204,6 +204,8 @@ if gi_bytes + us_bytes >= 65536 or gi_bytes == 0 or us_bytes == 0:
 
 fin = {t.get("name"): t for t in (spec.get("finally") or [])}
 dd = fin.get("notify-datadog") or {}
+if dd.get("onError") != "continue":
+    errs.append(f"finally.notify-datadog expected onError='continue', got {dd.get('onError')!r}")
 dd_params = {p.get("name"): p.get("value", "") for p in (dd.get("params") or [])}
 if "debug" in dd_params:
     errs.append("finally.notify-datadog must have 0 'name: debug' params")
@@ -233,6 +235,34 @@ if sl_bytes >= 65536 or sl_bytes == 0:
     errs.append(f"finally.slack script bytes {sl_bytes} out of range (1..65535)")
 if re.search(r'(?m)^\s*(?:function\s+)?record_error\s*(?:\(\))?\s*\{', sl_scr):
     errs.append("finally.slack script must have 0 definitions of unused record_error()")
+
+def strip_comment_lines(text):
+    joined = re.sub(r"\\\r?\n[ \t]*", " ", text)
+    return "\n".join(ln for ln in joined.splitlines() if not ln.lstrip().startswith("#"))
+
+gi_code = strip_comment_lines(gi_scr)
+us_code = strip_comment_lines(us_s.get("script") or "")
+sl_code = strip_comment_lines(sl_scr)
+for lbl, code_txt in (("get-info", gi_code), ("update-smartsheet", us_code), ("slack", sl_code)):
+    rto_hits = re.findall(r"--request-timeout(?:=[^\s'\";)]+)?", code_txt)
+    if rto_hits:
+        errs.append(f"{lbl} script contains {len(rto_hits)} '--request-timeout' flag(s): {rto_hits}")
+
+all_sl_kctl = re.findall(r"(?:timeout\s+10\s+)?kubectl\s+get\b", sl_code)
+unwrapped_sl_kctl = [m for m in all_sl_kctl if not m.startswith("timeout")]
+if len(all_sl_kctl) != 4 or unwrapped_sl_kctl:
+    errs.append(
+        f"slack script expected 4 'timeout 10 kubectl get' calls and 0 bare 'kubectl get' calls, "
+        f"got total={len(all_sl_kctl)} bare={len(unwrapped_sl_kctl)}"
+    )
+for k_label, k_pat in (
+    ("taskrun", r"\btimeout\s+10\s+kubectl\s+get\s+taskrun\b"),
+    ("snapshot", r"\btimeout\s+10\s+kubectl\s+get\s+snapshot\b[^\n]*\s--\s"),
+    ("release-by-name", r"\btimeout\s+10\s+kubectl\s+get\s+release\b[^\n]*\s--\s"),
+    ("release-list", r"\btimeout\s+10\s+kubectl\s+get\s+releases?\b(?![^\n]*\s--\s)"),
+):
+    if not re.search(k_pat, sl_code):
+        errs.append(f"slack script missing 'timeout 10 kubectl get' wrapper for {k_label}")
 
 for s_label, s_obj in (("get-info", gi_s), ("update-smartsheet", us_s), ("slack", sl_step)):
     if s_obj.get("image") != expected_img:
@@ -321,6 +351,14 @@ for rel in (".cursor/rules/020-execution-layer-reference.mdc", ".cursor/skills/a
     if "${DEBUG:-false}" not in txt:
         errs.append(f"{rel} missing env-bound ${{DEBUG:-false}}")
 
+r010 = read(".cursor/rules/010-tekton-pipelines.mdc")
+if "passing `--request-timeout=15s` on `kubectl` calls" in r010:
+    errs.append("010-tekton-pipelines.mdc still contains 'passing `--request-timeout=15s` on `kubectl` calls'")
+if not (("--request-timeout" in r010) and ("localhost:8080" in r010 or "v1.27" in r010)):
+    errs.append(
+        "010-tekton-pipelines.mdc must document localhost:8080 or v1.27 --request-timeout avoidance on bare in-cluster kubectl"
+    )
+
 r020 = read(".cursor/rules/020-execution-layer-reference.mdc")
 if "head -c" in r020:
     errs.append("020-execution-layer-reference.mdc must have 0 occurrences of 'head -c' (slices off === ERRORS ===)")
@@ -347,6 +385,15 @@ for runner_doc in (
     if "FBC_SKIP_SIBLING_SUITES=1" not in read(runner_doc):
         errs.append(f"{runner_doc} missing FBC_SKIP_SIBLING_SUITES=1 on tests/*.sh loop")
 
+askill = read(".cursor/skills/add-tekton-task/SKILL.md")
+if "| kubectl/oc API calls | 60s |" in askill:
+    errs.append("add-tekton-task/SKILL.md still contains '| kubectl/oc API calls | 60s |'")
+askill_plain = askill.replace("`", "").lower()
+if not (("never --request-timeout" in askill_plain and "kubectl" in askill_plain) or "localhost:8080" in askill):
+    errs.append(
+        "add-tekton-task/SKILL.md must document 'never --request-timeout' (or localhost:8080) on bare in-cluster kubectl"
+    )
+
 vskill = read(".cursor/skills/validate-tekton-pipeline/SKILL.md")
 if "/home/" in vskill:
     errs.append("validate-tekton-pipeline/SKILL.md still contains hardcoded /home/ path")
@@ -372,7 +419,7 @@ PYEOF
     fail "T-13.4c docs alignment check: ${docs_check}"
   fi
 
-  # 5. Run all 3 sibling test scripts in tests/*.sh (skipping self, gated by FBC_SKIP_SIBLING_SUITES=1 in CI)
+  # 5. Run all sibling test scripts in tests/*.sh (skipping self, gated by FBC_SKIP_SIBLING_SUITES=1 in CI)
   if [[ "${FBC_SKIP_SIBLING_SUITES:-0}" != "1" ]]; then
     local sib
     for sib in "${REPO_ROOT}"/tests/*.sh; do
@@ -462,6 +509,8 @@ PYEOF
   else
     fail "T-14.3 Slack fallback '--' check: ${dd_chk}"
   fi
+
+  assert_kubectl_calls_no_bare_rto "T-14.3 Slack kubectl calls omit bare --request-timeout" "${SANDBOX}/kubectl-calls.jsonl"
 
   # 3b. Empty SCENARIO_RELEASE="" with empty TaskRun results -> recovers GOLDEN_RELEASE_ID & PipelineRunTimeout via list lookup (CR2-L5)
   setup_sandbox "t14_empty_release_list_fallback"

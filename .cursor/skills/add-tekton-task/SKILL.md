@@ -89,7 +89,7 @@ set -eo pipefail
 
 | Command Type | Timeout |
 |-------------|---------|
-| kubectl/oc API calls | 60s |
+| kubectl/oc API calls | 15s-30s via outer OS `timeout` / `run_capture` (never `--request-timeout` on bare in-cluster `kubectl`, which triggers `kubectl v1.27.2` `localhost:8080` bypass) |
 | git clone | 120s |
 | git fetch/push | 45s-60s |
 | helm pull/push | 120s |

@@ -8,8 +8,9 @@
 #    its 90s internal SMARTSHEET_DEADLINE inside the 180s step timeout prevents DeadlineExceeded.
 # 3. [Gotcha]: Multiple `when` entries under the same task are AND-ed; finally.slack-webhook-notification
 #    (timeout: 3m, fail-safe FINAL_EXIT_CODE=0) gates solely on `tasks.status in ["Failed"]` (skipped
-#    natively on dummy-bundle exit 0) and queries plain kubectl TaskRun List (.type == "Succeeded") +
-#    K8S_NAME_RE-validated `--` Snapshot/Release hybrid fallback.
+#    natively on dummy-bundle exit 0) and queries OS-`timeout`-wrapped kubectl TaskRun List (.type == "Succeeded")
+#    + K8S_NAME_RE-validated `--` Snapshot/Release hybrid fallback; never pass `--request-timeout` on bare
+#    in-cluster `kubectl` (triggers `kubectl v1.27.2` `kubernetes#118361` `localhost:8080` InClusterConfig bypass).
 # 4. [Constraint]: Kubernetes caps each step container's /dev/termination-log (Tekton results) at 4096B
 #    (error-summary <200 chars), while Tekton place-scripts base64-encodes inline script: blocks into
 #    init-container argv subject to Linux MAX_ARG_STRLEN (128 KiB; combined raw step scripts <65536B);
@@ -25,8 +26,8 @@
 #    L2 ownership (FBC Stage/Prod, Run, Channel written by report-fbc-build-status.yaml on build and updated
 #    by fbc-post-release.yaml on release failure or Succeeded retry self-healing via canonical bundle-derived
 #    vX.Y L0 lookup and `| last` exact BundleID match, zero fallback).
-# 7. [Security]: finally.notify-datadog is pinned to b9392e9cbb31fd9d9ed87296d6d92881311410a7 (v1.1,
-#    VMER-2649, where PARAM_TAGS env: and kctl() _xt xtrace suppression are active; keep 0 debug params;
+# 7. [Security]: finally.notify-datadog (onError: continue) is pinned to b9392e9cbb31fd9d9ed87296d6d92881311410a7
+#    (v1.1, VMER-2649, where PARAM_TAGS env: and kctl() _xt xtrace suppression are active; keep 0 debug params;
 #    VMER-2555 tracks pipelines/update-bundle.yaml:885). Bind all Tekton params/context via env: (0 envFrom),
 #    place all optional: true secretKeyRef entries strictly AFTER all value: entries to prevent kubelet
 #    $(VAR) secret expansion, and guard secrets with GIT_ASKPASS, _xt, and quoted "${tok}" redaction.
@@ -990,7 +991,7 @@ spec:
               # Deterministic Release resolution + Snapshot/Release fetch
               if [[ -z "${release_id}" ]]; then
                 releases_list_json=""
-                if ! run_capture "List Releases" 60 releases_list_json 'kubectl get release -o json --request-timeout=15s'; then
+                if ! run_capture "List Releases" 20 releases_list_json 'kubectl get release -o json'; then
                   record_error "Failed to list Release CRs for snapshot ${snapshot_id}"
                   exit 1
                 fi
@@ -1005,12 +1006,12 @@ spec:
 
               export K8S_SNAPSHOT_ID="${snapshot_id}" K8S_RELEASE_ID="${release_id}"
               snapshot_data=""
-              if ! run_capture "Fetch Snapshot" 60 snapshot_data 'kubectl get snapshot -o json --request-timeout=15s -- "$K8S_SNAPSHOT_ID"'; then
+              if ! run_capture "Fetch Snapshot" 20 snapshot_data 'kubectl get snapshot -o json -- "$K8S_SNAPSHOT_ID"'; then
                 record_error "Failed to fetch Snapshot ${snapshot_id}"
                 exit 1
               fi
               release_data=""
-              if ! run_capture "Fetch Release" 60 release_data 'kubectl get release -o json --request-timeout=15s -- "$K8S_RELEASE_ID"'; then
+              if ! run_capture "Fetch Release" 20 release_data 'kubectl get release -o json -- "$K8S_RELEASE_ID"'; then
                 record_error "Failed to fetch Release ${release_id}"
                 exit 1
               fi
@@ -1493,6 +1494,7 @@ spec:
               exit 0
   finally:
     - name: notify-datadog
+      onError: continue
       timeout: "5m"
       params:
         - name: pipeline-name
@@ -1671,9 +1673,9 @@ spec:
 
               TASKRUN_JSON=""
               if [[ "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} && -n "${PIPELINERUN_NAME}" ]]; then
-                TASKRUN_JSON=$(kubectl get taskrun -n "${PIPELINERUN_NS}" \
+                TASKRUN_JSON=$(timeout 10 kubectl get taskrun -n "${PIPELINERUN_NS}" \
                   -l "tekton.dev/pipelineRun=${PIPELINERUN_NAME},tekton.dev/pipelineTask=get-info" \
-                  -o json --request-timeout=10s 2>/dev/null) || TASKRUN_JSON=""
+                  -o json 2>/dev/null) || TASKRUN_JSON=""
               fi
 
               tr_result() {
@@ -1728,7 +1730,7 @@ spec:
                 fi
 
                 if [[ -n "${snapshot_name}" && "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} ]]; then
-                  snap_json=$(kubectl get snapshot -n "${PIPELINERUN_NS}" -o json --request-timeout=10s -- "${snapshot_name}" 2>/dev/null) || snap_json=""
+                  snap_json=$(timeout 10 kubectl get snapshot -n "${PIPELINERUN_NS}" -o json -- "${snapshot_name}" 2>/dev/null) || snap_json=""
                   if [[ -n "${snap_json}" ]]; then
                     if [[ "${APPLICATION}" == "unknown" ]]; then
                       APPLICATION=$(normalize_k8s_name "$(jq -r '.spec.application // "unknown"' <<< "${snap_json}" 2>/dev/null || echo "unknown")")
@@ -1741,9 +1743,9 @@ spec:
 
                 rel_json=""
                 if [[ -n "${release_name_arg}" && "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} ]]; then
-                  rel_json=$(kubectl get release -n "${PIPELINERUN_NS}" -o json --request-timeout=10s -- "${release_name_arg}" 2>/dev/null) || rel_json=""
+                  rel_json=$(timeout 10 kubectl get release -n "${PIPELINERUN_NS}" -o json -- "${release_name_arg}" 2>/dev/null) || rel_json=""
                 elif [[ -n "${snapshot_name}" && -n "${RELEASEPLAN_ID}" && "${RELEASEPLAN_ID}" =~ ${K8S_NAME_RE} && "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} ]]; then
-                  rel_list=$(kubectl get release -n "${PIPELINERUN_NS}" -o json --request-timeout=10s 2>/dev/null) || rel_list=""
+                  rel_list=$(timeout 10 kubectl get release -n "${PIPELINERUN_NS}" -o json 2>/dev/null) || rel_list=""
                   if [[ -n "${rel_list}" ]]; then
                     rel_json=$(jq -c --arg s "${snapshot_name}" --arg rp "${RELEASEPLAN_ID}" \
                       '[.items[]? | select(.spec.snapshot == $s and .spec.releasePlan == $rp)] | sort_by(.metadata.creationTimestamp) | last // empty' \

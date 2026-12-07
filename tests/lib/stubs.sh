@@ -273,8 +273,6 @@ fail_flag = False
 max_time = None
 data_body = ""
 has_data = False
-has_bearer = False
-auth_hdr = ""
 url = ""
 
 i = 0
@@ -319,14 +317,6 @@ while i < len(args):
         i += 1
         continue
     if a in ("-H", "--header") and i + 1 < len(args):
-        hdr = args[i + 1]
-        if hdr.lower().startswith("authorization:"):
-            auth_hdr = hdr
-            val_part = hdr.split(":", 1)[1].strip()
-            if val_part.lower().startswith("bearer "):
-                tok_part = val_part[7:].strip()
-                if len(tok_part) > 0:
-                    has_bearer = True
         i += 2
         continue
     if a in ("-d", "--data", "--data-raw", "--data-binary") and i + 1 < len(args):
@@ -360,7 +350,6 @@ while i < len(args):
 if not method:
     method = "POST" if has_data else "GET"
 
-ep = "slack_webhook"
 delay = float(os.environ.get("MOCK_CURL_DELAY_SLACK", os.environ.get("MOCK_CURL_DELAY", "0")))
 status = int(os.environ.get("MOCK_SLACK_HTTP_CODE", "200"))
 
@@ -375,7 +364,7 @@ if max_time is not None and (max_time <= 0 or delay > max_time):
     if max_time > 0:
         time.sleep(max_time)
     with open(req_log, "a", encoding="utf-8") as lf:
-        lf.write(json.dumps({"endpoint": ep, "method": method, "max_time": max_time, "exit_code": 28, "has_bearer": has_bearer}) + "\n")
+        lf.write(json.dumps({"method": method, "max_time": max_time, "exit_code": 28}) + "\n")
     write_fmt_out("000")
     sys.stderr.write(f"curl: (28) Operation timed out after {int(max(max_time, 0)*1000)} milliseconds\n")
     sys.exit(28)
@@ -391,7 +380,7 @@ else:
     resp_body = "mock slack error"
 
 with open(req_log, "a", encoding="utf-8") as lf:
-    lf.write(json.dumps({"endpoint": ep, "method": method, "max_time": max_time, "status": status, "exit_code": 0, "has_bearer": has_bearer}) + "\n")
+    lf.write(json.dumps({"method": method, "max_time": max_time, "status": status, "exit_code": 0}) + "\n")
 
 if not (fail_flag and status >= 400):
     if out_file:

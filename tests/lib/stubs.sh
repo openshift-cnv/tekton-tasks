@@ -9,10 +9,9 @@ setup_sandbox() {
   SANDBOX="${WORK_ROOT}/${name}"
   rm -rf "${SANDBOX}"
   TEKTON_RESULTS_DIR="${SANDBOX}/results"
-  SHARED_DIR="${SANDBOX}/shared"
   BARE_FBC_REPO="${SANDBOX}/fbc-remote.git"
   BARE_PAYLOAD_REPO="${SANDBOX}/payload-remote.git"
-  mkdir -p "${SANDBOX}/bin" "${TEKTON_RESULTS_DIR}" "${SHARED_DIR}" "${SANDBOX}/home" "${SANDBOX}/tmp"
+  mkdir -p "${SANDBOX}/bin" "${TEKTON_RESULTS_DIR}" "${SANDBOX}/home" "${SANDBOX}/tmp"
 
   "${REAL_GIT}" init -q --bare --initial-branch=main "${BARE_FBC_REPO}"
   "${REAL_GIT}" -C "${BARE_FBC_REPO}" config uploadpack.allowReachableSHA1InWant true
@@ -47,10 +46,8 @@ setup_sandbox() {
   : > "${SANDBOX}/git-ops.log"
   : > "${SANDBOX}/kubectl-calls.jsonl"
   : > "${SANDBOX}/curl-requests.jsonl"
-  : > "${SANDBOX}/smartsheet-puts.jsonl"
   : > "${SANDBOX}/slack-posts.jsonl"
 
-  write_default_smartsheet_fixtures
   install_kubectl_stub
   install_curl_stub
   install_git_wrapper
@@ -363,22 +360,9 @@ while i < len(args):
 if not method:
     method = "POST" if has_data else "GET"
 
-if "/sheets/" in url and url.endswith("/columns"):
-    ep = "smartsheet_columns"
-    delay = float(os.environ.get("MOCK_CURL_DELAY_COLUMNS", os.environ.get("MOCK_CURL_DELAY", "0")))
-    status = int(os.environ.get("MOCK_SMARTSHEET_COLUMNS_CODE", os.environ.get("MOCK_SMARTSHEET_HTTP_CODE", "200")))
-elif "/sheets/" in url and url.endswith("/rows") and method == "PUT":
-    ep = "smartsheet_put"
-    delay = float(os.environ.get("MOCK_CURL_DELAY_PUT", os.environ.get("MOCK_CURL_DELAY", "0")))
-    status = int(os.environ.get("MOCK_SMARTSHEET_PUT_CODE", os.environ.get("MOCK_SMARTSHEET_HTTP_CODE", "200")))
-elif "/sheets/" in url:
-    ep = "smartsheet_sheet"
-    delay = float(os.environ.get("MOCK_CURL_DELAY_SHEET", os.environ.get("MOCK_CURL_DELAY", "0")))
-    status = int(os.environ.get("MOCK_SMARTSHEET_SHEET_CODE", os.environ.get("MOCK_SMARTSHEET_HTTP_CODE", "200")))
-else:
-    ep = "slack_webhook"
-    delay = float(os.environ.get("MOCK_CURL_DELAY_SLACK", os.environ.get("MOCK_CURL_DELAY", "0")))
-    status = int(os.environ.get("MOCK_SLACK_HTTP_CODE", "200"))
+ep = "slack_webhook"
+delay = float(os.environ.get("MOCK_CURL_DELAY_SLACK", os.environ.get("MOCK_CURL_DELAY", "0")))
+status = int(os.environ.get("MOCK_SLACK_HTTP_CODE", "200"))
 
 def write_fmt_out(code_str):
     if write_fmt:
@@ -399,42 +383,12 @@ if max_time is not None and (max_time <= 0 or delay > max_time):
 if delay > 0:
     time.sleep(delay)
 
-if ep.startswith("smartsheet_") and os.environ.get("MOCK_CURL_STDERR_LEAK_PROBE") == "1":
-    with open(req_log, "a", encoding="utf-8") as lf:
-        lf.write(json.dumps({"endpoint": ep, "method": method, "max_time": max_time, "exit_code": 22, "has_bearer": has_bearer}) + "\n")
-    write_fmt_out("000")
-    sys.stderr.write(f"curl: (22) URL {url} rejected header {auth_hdr}\n")
-    sys.exit(22)
-
-if ep.startswith("smartsheet_") and not has_bearer:
-    status = 401
-
-if ep == "smartsheet_columns":
-    if "MOCK_SMARTSHEET_COLUMNS_RAW_BODY" in os.environ:
-        resp_body = os.environ["MOCK_SMARTSHEET_COLUMNS_RAW_BODY"]
-    elif 200 <= status < 300:
-        resp_body = open(os.path.join(sandbox, "fixture-smartsheet-columns.json"), encoding="utf-8").read()
-    else:
-        resp_body = json.dumps({"errorCode": status, "message": "mock columns error"})
-elif ep == "smartsheet_sheet":
-    if 200 <= status < 300:
-        resp_body = open(os.path.join(sandbox, "fixture-smartsheet-sheet.json"), encoding="utf-8").read()
-    else:
-        resp_body = json.dumps({"errorCode": status, "message": "mock sheet error"})
-elif ep == "smartsheet_put":
-    if 200 <= status < 300:
-        with open(os.path.join(sandbox, "smartsheet-puts.jsonl"), "a", encoding="utf-8") as pf:
-            pf.write(data_body.strip() + "\n")
-        resp_body = '{"message":"SUCCESS","resultCode":0}'
-    else:
-        resp_body = json.dumps({"errorCode": status, "message": "mock put error"})
+if 200 <= status < 300:
+    with open(os.path.join(sandbox, "slack-posts.jsonl"), "a", encoding="utf-8") as sf:
+        sf.write(data_body.strip() + "\n")
+    resp_body = "ok"
 else:
-    if 200 <= status < 300:
-        with open(os.path.join(sandbox, "slack-posts.jsonl"), "a", encoding="utf-8") as sf:
-            sf.write(data_body.strip() + "\n")
-        resp_body = "ok"
-    else:
-        resp_body = "mock slack error"
+    resp_body = "mock slack error"
 
 with open(req_log, "a", encoding="utf-8") as lf:
     lf.write(json.dumps({"endpoint": ep, "method": method, "max_time": max_time, "status": status, "exit_code": 0, "has_bearer": has_bearer}) + "\n")

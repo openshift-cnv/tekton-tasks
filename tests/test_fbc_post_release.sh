@@ -45,15 +45,15 @@ source "${LIB_DIR}/driver.sh"
 source "${LIB_DIR}/scenarios_acceptance.sh"
 # shellcheck source=tests/lib/scenarios_resilience.sh
 source "${LIB_DIR}/scenarios_resilience.sh"
-# shellcheck source=tests/lib/scenarios_smartsheet_and_traps.sh
-source "${LIB_DIR}/scenarios_smartsheet_and_traps.sh"
+# shellcheck source=tests/lib/scenarios_traps.sh
+source "${LIB_DIR}/scenarios_traps.sh"
 # shellcheck source=tests/lib/scenarios_static_and_fallbacks.sh
 source "${LIB_DIR}/scenarios_static_and_fallbacks.sh"
 
 # Layer 4: Extract live step scripts from fbc/fbc-post-release.yaml
 extract_fbc_pipeline_artifacts "${PIPELINE_FILE}" "${EXTRACTED_DIR}"
 
-# Layer 1: Execute all executable specifications T-1..T-14
+# Layer 1: Execute all executable specifications T-1..T-10, T-12..T-14
 scenario_t1_valid_stage_and_allowlist
 scenario_t2_valid_production_channels
 scenario_t3_and_t3b_all_dummy_skip
@@ -64,8 +64,7 @@ scenario_t7_and_t7b_versions_and_golden_parity
 scenario_t8_idempotent_production_rerun
 scenario_t9_push_race_retries_and_headroom
 scenario_t10_and_t10b_secret_hygiene_and_askpass
-scenario_t11_smartsheet_edge_cases_and_budgets
-scenario_t12_traps_sentinels_and_malformed_200
+scenario_t12_traps_and_warn_flood
 scenario_t13_static_ci_and_sibling_suites
 scenario_t14_strenv_and_slack_fallbacks
 

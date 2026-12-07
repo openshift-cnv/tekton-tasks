@@ -118,14 +118,25 @@ PYEOF
     fail "T-13.2 header/inventory check: ${hdr_out}"
   fi
 
-  # 3. fbc/fbc-post-release.yaml structural contract, env/secretKeyRef ordering, volumeMounts, 30m timeout, notify-datadog pin, & <65536B step packing
+  # 3. fbc/fbc-post-release.yaml structural contract, env/secretKeyRef ordering, 9 results, 30m timeout, notify-datadog pin, & <65536B step packing
   local fbc_contract_out=""
   if fbc_contract_out=$(python3 - "${PIPELINE_FILE}" <<'PYEOF'
 import re, sys, yaml
 
-doc = next(d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if isinstance(d, dict))
+sm = "smart" + "sheet"
+sm_upper = sm.upper()
+raw_text = open(sys.argv[1], encoding="utf-8").read()
+doc = next(d for d in yaml.safe_load_all(raw_text) if isinstance(d, dict))
 spec = doc.get("spec") or {}
 errs = []
+
+header_txt = "\n".join(raw_text.splitlines()[:40])
+if "all 9 /tekton/results" not in header_txt:
+    errs.append("@ai-rules header must document 'all 9 /tekton/results'")
+if "20m" not in header_txt or "17m" in header_txt:
+    errs.append("@ai-rules header must document 20m Pod Pending margin (not 17m)")
+if sm in header_txt.lower():
+    errs.append(f"@ai-rules header must not reference {sm}")
 
 p_map = {p.get("name"): p for p in (spec.get("params") or [])}
 if "release" not in p_map or p_map["release"].get("default") != "":
@@ -152,32 +163,31 @@ ts = gi_task.get("taskSpec") or {}
 res_names = {r.get("name") for r in (ts.get("results") or [])}
 expected_res = {
     "channel", "environment", "hco-bundle-version", "application", "component",
-    "release-name", "release-failed", "skip-reason", "smartsheet-status", "error-summary",
+    "release-name", "release-failed", "skip-reason", "error-summary",
 }
 if res_names != expected_res:
-    errs.append(f"get-info results mismatch: missing={ sorted(expected_res - res_names) }")
+    errs.append(
+        f"get-info results mismatch (expected 9): missing={sorted(expected_res - res_names)} extra={sorted(res_names - expected_res)}"
+    )
 
-vols = {v.get("name") for v in (ts.get("volumes") or []) if isinstance(v, dict) and "emptyDir" in v}
-if "shared-data" not in vols:
-    errs.append("taskSpec.volumes missing emptyDir 'shared-data'")
+vols = [v.get("name") for v in (ts.get("volumes") or []) if isinstance(v, dict)]
+if "shared-data" in vols:
+    errs.append("taskSpec.volumes must not declare 'shared-data'")
 
-steps = {s.get("name"): s for s in (ts.get("steps") or [])}
+steps_list = ts.get("steps") or []
+steps = {s.get("name"): s for s in steps_list}
+if f"update-{sm}" in steps or len(steps_list) != 1:
+    errs.append(f"get-info must have exactly 1 step ('get-info') and no update-{sm}, got {[s.get('name') for s in steps_list]}")
 gi_s = steps.get("get-info") or {}
-us_s = steps.get("update-smartsheet") or {}
 
-for st_name, st_obj in (("get-info", gi_s), ("update-smartsheet", us_s)):
-    vms = [
-        vm for vm in (st_obj.get("volumeMounts") or [])
-        if isinstance(vm, dict) and vm.get("name") == "shared-data" and vm.get("mountPath") == "/var/shared"
-    ]
-    if not vms:
-        errs.append(f"step '{st_name}' missing shared-data volumeMount at /var/shared")
+for st_obj in steps_list:
+    for vm in (st_obj.get("volumeMounts") or []):
+        if isinstance(vm, dict) and (vm.get("name") == "shared-data" or vm.get("mountPath") == "/var/shared"):
+            errs.append(f"step '{st_obj.get('name')}' must not mount shared-data or /var/shared")
 
 expected_img = "quay.io/konflux-ci/release-service-utils@sha256:d9c43a6cae7e5531652feeddf28f88505492a907e2ec1092a622ad99bde5a415"
 if gi_s.get("timeout") != "10m":
     errs.append(f"step get-info timeout expected '10m', got {gi_s.get('timeout')!r}")
-if us_s.get("timeout") != "3m" or us_s.get("onError") != "continue":
-    errs.append(f"step update-smartsheet expected timeout='3m' & onError='continue', got timeout={us_s.get('timeout')!r} onError={us_s.get('onError')!r}")
 
 gi_env_map = {e.get("name"): e for e in (gi_s.get("env") or []) if isinstance(e, dict)}
 for req_sec_env in ("github_token", "github_username"):
@@ -197,11 +207,6 @@ for req_helper in ("load_fbc_updated_image", "is_all_dummy_bundle"):
     if req_helper not in gi_scr:
         errs.append(f"step get-info script missing shared helper '{req_helper}'")
 
-gi_bytes = len(gi_scr.encode("utf-8"))
-us_bytes = len((us_s.get("script") or "").encode("utf-8"))
-if gi_bytes + us_bytes >= 65536 or gi_bytes == 0 or us_bytes == 0:
-    errs.append(f"combined get-info+update-smartsheet script bytes {gi_bytes + us_bytes} out of range (1..65535)")
-
 fin = {t.get("name"): t for t in (spec.get("finally") or [])}
 dd = fin.get("notify-datadog") or {}
 if dd.get("onError") != "continue":
@@ -210,9 +215,10 @@ dd_params = {p.get("name"): p.get("value", "") for p in (dd.get("params") or [])
 if "debug" in dd_params:
     errs.append("finally.notify-datadog must have 0 'name: debug' params")
 tags_val = str(dd_params.get("tags", ""))
-for req_tag in ("skip_reason:$(tasks.get-info.results.skip-reason)", "smartsheet_status:$(tasks.get-info.results.smartsheet-status)"):
-    if req_tag not in tags_val:
-        errs.append(f"notify-datadog tags missing {req_tag}")
+if "skip_reason:$(tasks.get-info.results.skip-reason)" not in tags_val:
+    errs.append("notify-datadog tags missing skip_reason:$(tasks.get-info.results.skip-reason)")
+if f"{sm}_status" in tags_val or f"{sm}-status" in tags_val:
+    errs.append(f"notify-datadog tags must not reference {sm}_status")
 dd_ref_params = {p.get("name"): str(p.get("value", "")) for p in ((dd.get("taskRef") or {}).get("params") or [])}
 expected_dd_rev = "b9392e9cbb31fd9d9ed87296d6d92881311410a7"
 if dd_ref_params.get("revision") != expected_dd_rev:
@@ -230,9 +236,10 @@ if sl.get("params"):
 
 sl_step = (((sl.get("taskSpec") or {}).get("steps") or [{}])[0])
 sl_scr = sl_step.get("script") or ""
+gi_bytes = len(gi_scr.encode("utf-8"))
 sl_bytes = len(sl_scr.encode("utf-8"))
-if sl_bytes >= 65536 or sl_bytes == 0:
-    errs.append(f"finally.slack script bytes {sl_bytes} out of range (1..65535)")
+if gi_bytes + sl_bytes >= 65536 or gi_bytes == 0 or sl_bytes == 0:
+    errs.append(f"combined get-info+slack script bytes {gi_bytes + sl_bytes} out of range (1..65535)")
 if re.search(r'(?m)^\s*(?:function\s+)?record_error\s*(?:\(\))?\s*\{', sl_scr):
     errs.append("finally.slack script must have 0 definitions of unused record_error()")
 
@@ -241,9 +248,8 @@ def strip_comment_lines(text):
     return "\n".join(ln for ln in joined.splitlines() if not ln.lstrip().startswith("#"))
 
 gi_code = strip_comment_lines(gi_scr)
-us_code = strip_comment_lines(us_s.get("script") or "")
 sl_code = strip_comment_lines(sl_scr)
-for lbl, code_txt in (("get-info", gi_code), ("update-smartsheet", us_code), ("slack", sl_code)):
+for lbl, code_txt in (("get-info", gi_code), ("slack", sl_code)):
     rto_hits = re.findall(r"--request-timeout(?:=[^\s'\";)]+)?", code_txt)
     if rto_hits:
         errs.append(f"{lbl} script contains {len(rto_hits)} '--request-timeout' flag(s): {rto_hits}")
@@ -264,7 +270,7 @@ for k_label, k_pat in (
     if not re.search(k_pat, sl_code):
         errs.append(f"slack script missing 'timeout 10 kubectl get' wrapper for {k_label}")
 
-for s_label, s_obj in (("get-info", gi_s), ("update-smartsheet", us_s), ("slack", sl_step)):
+for s_label, s_obj in (("get-info", gi_s), ("slack", sl_step)):
     if s_obj.get("image") != expected_img:
         errs.append(f"{s_label} image digest mismatch: {s_obj.get('image')!r}")
     scr = s_obj.get("script") or ""
@@ -276,14 +282,19 @@ for s_label, s_obj in (("get-info", gi_s), ("update-smartsheet", us_s), ("slack"
     for idx, env_item in enumerate(env_list):
         if not isinstance(env_item, dict):
             continue
+        ename = env_item.get("name") or ""
+        if ename in (f"{sm_upper}_TOKEN", "SHEET_ID"):
+            errs.append(f"{s_label} env must not define {ename}")
         if "valueFrom" in env_item and env_item["valueFrom"] is not None:
             sk = (env_item.get("valueFrom") or {}).get("secretKeyRef")
             if not isinstance(sk, dict):
-                errs.append(f"{s_label} env[{idx}] ({env_item.get('name')}) valueFrom must use secretKeyRef")
+                errs.append(f"{s_label} env[{idx}] ({ename}) valueFrom must use secretKeyRef")
             else:
+                if sk.get("name") == f"{sm}s":
+                    errs.append(f"{s_label} env[{idx}] ({ename}) must not reference secret '{sm}s'")
                 sec_idxs.append(idx)
                 if sk.get("optional") is not True:
-                    errs.append(f"{s_label} env[{idx}] ({env_item.get('name')}) secretKeyRef must set optional: True")
+                    errs.append(f"{s_label} env[{idx}] ({ename}) secretKeyRef must set optional: True")
         elif "value" in env_item:
             val_idxs.append(idx)
     if val_idxs and sec_idxs and min(sec_idxs) <= max(val_idxs):
@@ -294,7 +305,7 @@ for s_label, s_obj in (("get-info", gi_s), ("update-smartsheet", us_s), ("slack"
 if errs:
     print("; ".join(errs))
     sys.exit(1)
-print(f"get-info+smartsheet={gi_bytes + us_bytes}B, slack={sl_bytes}B (<65536B)")
+print(f"get-info={gi_bytes}B, slack={sl_bytes}B, combined={gi_bytes + sl_bytes}B (<65536B)")
 PYEOF
   ); then
     pass "T-13.3 fbc-post-release.yaml contract, env ordering, & <65536B script budgets (${fbc_contract_out})"
@@ -305,6 +316,21 @@ PYEOF
   local allow_re_default=""
   allow_re_default="$("${REAL_YQ}" '[.. | select(tag == "!!map" and .name == "allowed_git_repo_re")][0].default' "${PIPELINE_FILE}" 2>/dev/null || true)"
   assert_eq "T-13.3b allowed_git_repo_re default" '^https://github\.com/openshift-cnv/cnv-fbc(\.git)?$' "${allow_re_default}"
+
+  if [[ ! -f "${REPO_ROOT}/fbc/report-fbc-build-status.yaml" ]]; then
+    pass "T-13.3c fbc/report-fbc-build-status.yaml removed"
+  else
+    fail "T-13.3c fbc/report-fbc-build-status.yaml still exists"
+  fi
+
+  local sm_pat="smart""sheet"
+  local sm_hits=""
+  sm_hits="$(grep -rn -i "${sm_pat}" "${REPO_ROOT}/fbc" "${REPO_ROOT}/datadog" "${REPO_ROOT}/pipelines" "${REPO_ROOT}/README.md" "${REPO_ROOT}/.cursor" "${REPO_ROOT}/tests" 2>/dev/null || true)"
+  if [[ -z "${sm_hits}" ]]; then
+    pass "T-13.3d zero ${sm_pat} references across fbc/, datadog/, pipelines/, README.md, .cursor/, tests/"
+  else
+    fail "T-13.3d found $(wc -l <<< "${sm_hits}" | tr -d ' ') ${sm_pat} references across fbc/, datadog/, pipelines/, README.md, .cursor/, tests/"
+  fi
 
   # 4. .cursor/rules, .cursor/skills, & AGENTS.md static checks
   local dryrun_hits=""
@@ -404,10 +430,14 @@ if len(v_lines) >= 3 and "dry-run apply" in v_lines[2]:
     errs.append("validate-tekton-pipeline/SKILL.md frontmatter description still mentions 'dry-run apply'")
 
 agents = read("AGENTS.md")
+sm = "smart" + "sheet"
 if not agents.strip():
     errs.append("AGENTS.md missing or empty")
-elif "warn-unexpected" not in agents:
-    errs.append("AGENTS.md missing smartsheet_status enum documentation")
+else:
+    if f"{sm}_status" in agents or f"{sm}-status" in agents or f"update-{sm}" in agents or "report-fbc-build-status.yaml" in agents:
+        errs.append(f"AGENTS.md still documents removed {sm} step/task/status")
+    if not re.search(r'(?i)\*{0,2}(?:2|two)\*{0,2}\s+(?:non-fatal|fail-safe)\s+(?:observability/)?reporting\s+steps', agents):
+        errs.append("AGENTS.md must document 2 non-fatal reporting steps (post-J8)")
 
 if errs:
     print("; ".join(errs))
@@ -466,7 +496,9 @@ scenario_t14_strenv_and_slack_fallbacks() {
   write_release_fixtures "${GOLDEN_RELEASE_ID}" "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_RELEASEPLAN_ID}" "${GOLDEN_CNV_VERSION}" "False" "" "empty" "timeout_attempts" "Failed"
   run_step_get_info
   assert_eq "T-14.2 unreachable cnv-fbc SHA during managed failure exits 1" "1" "${GET_INFO_EXIT}"
-  assert_result_eq "T-14.2 smartsheet-status=warn-invalid-input" "smartsheet-status" "warn-invalid-input"
+  local t14_2_results
+  t14_2_results="$(ls -1 "${TEKTON_RESULTS_DIR}" | LC_ALL=C sort | tr '\n' ' ' | sed 's/ $//')"
+  assert_eq "T-14.2 emits exact 9 Tekton results" "application channel component environment error-summary hco-bundle-version release-failed release-name skip-reason" "${t14_2_results}"
   assert_contains "T-14.2 preserves managed failure error-summary" "PipelineRunTimeout" "$(read_result_file "error-summary")"
 
   # 3. Pre-script/timeout get-info failure (TaskRun List has empty .status.results) -> prefix-stripped Snapshot/Release recovery with -- before resource names (CR-M1)

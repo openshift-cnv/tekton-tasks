@@ -11,7 +11,7 @@ alwaysApply: false
 Every Tekton step uses one of two explicit exit modes:
 
 1. **Fail-fast default (`FINAL_EXIT_CODE=""`)** -- Standard pipeline steps initialize `FINAL_EXIT_CODE=""`, capture `local script_exit_code=$?` on line 1 of `execution_summary()` **before** `{ set +x; } 2>/dev/null`, set `FINAL_EXIT_CODE=1` on explicit errors and `FINAL_EXIT_CODE=0` at clean completion, and exit via `exit "${FINAL_EXIT_CODE:-$script_exit_code}"` so uncaught `set -eo pipefail` failures always propagate.
-2. **Fail-safe reporting mode (`FINAL_EXIT_CODE=0`)** -- Reserved strictly for the four non-fatal observability/reporting steps (`fbc/fbc-post-release.yaml` `update-smartsheet` and `finally.slack-webhook-notification`, `fbc/report-fbc-build-status.yaml`, and `datadog/send-datadog-notification.yaml`), paired with structured `WARN_LOG` entries and status results.
+2. **Fail-safe reporting mode (`FINAL_EXIT_CODE=0`)** -- Reserved strictly for the two non-fatal observability/reporting steps (`fbc/fbc-post-release.yaml` `finally.slack-webhook-notification` and `datadog/send-datadog-notification.yaml`), paired with structured `WARN_LOG` entries and status results.
 
 ## Full Fail-Fast Template
 

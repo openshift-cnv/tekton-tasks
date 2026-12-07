@@ -10,7 +10,7 @@ description: Guides adding a new Tekton pipeline task step using the Resilient E
 Before adding a task, determine:
 
 1. **Target pipeline** -- `pipelines/update-bundle.yaml`, `fbc/fbc-post-release.yaml`, or new file?
-2. **Exit mode** -- Standard fail-fast step (`FINAL_EXIT_CODE=""`) or one of the four explicitly designated non-fatal reporting steps (`FINAL_EXIT_CODE=0`)?
+2. **Exit mode** -- Standard fail-fast step (`FINAL_EXIT_CODE=""`) or one of the two explicitly designated non-fatal reporting steps (`FINAL_EXIT_CODE=0`)?
 3. **External calls** -- What commands does the step invoke (`git`, `helm`, `kubectl`, `curl`) and what step/task timeout budgets apply?
 
 ## Step-by-Step

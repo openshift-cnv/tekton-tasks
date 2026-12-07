@@ -1,8 +1,7 @@
 # tests/lib/driver.sh
-# Layer 2 & 3 protocol drivers for step-get-info, step-update-smartsheet, and finally.slack.
+# Layer 2 & 3 protocol drivers for step-get-info and finally.slack.
 
 GET_INFO_EXIT=0
-UPDATE_SMARTSHEET_EXIT=0
 SLACK_EXIT=0
 
 reset_driver_knobs() {
@@ -18,42 +17,12 @@ reset_driver_knobs() {
   SCENARIO_ALLOW_LANE_DOWNGRADE=""
   SCENARIO_GITHUB_TOKEN="ghp_test_token_default"
   SCENARIO_GITHUB_USERNAME="cnv-bot"
-  SCENARIO_SMARTSHEET_TOKEN="sm_test_token_default"
-  SCENARIO_SHEET_ID="777000"
   SCENARIO_WEBHOOK_URL="https://hooks.slack.example/services/T00/B00/default"
   UNSET_GITHUB_TOKEN="0"
   UNSET_GITHUB_USERNAME="0"
-  UNSET_SMARTSHEET_SECRET="0"
   UNSET_WEBHOOK_URL="0"
   SCENARIO_GETINFO_STEP_BUDGET_SECS=""
-  SCENARIO_SMARTSHEET_STEP_BUDGET_SECS=""
-  SCENARIO_SMARTSHEET_BUDGET_SECS=""
   SKIP_AUTO_TASKRUN_SYNTHESIS="0"
-}
-
-resolve_step_shared_dir() {
-  local task_name="$1" step_name="$2"
-  local mounted=""
-  mounted=$(python3 - "${EXTRACTED_DIR}/pipeline-wiring.json" "${task_name}" "${step_name}" <<'PYEOF'
-import json, sys
-
-wiring = json.load(open(sys.argv[1], encoding="utf-8"))
-task_obj = (wiring.get("tasks") or {}).get(sys.argv[2]) or {}
-declared = set(task_obj.get("volumes") or [])
-steps = task_obj.get("steps") or {}
-step_obj = steps.get(sys.argv[3]) or (next(iter(steps.values())) if steps and sys.argv[3] == "__first__" else {})
-for vm in step_obj.get("volume_mounts") or []:
-    if isinstance(vm, dict) and vm.get("mountPath") == "/var/shared" and vm.get("name") in declared:
-        sys.stdout.write(vm["name"])
-        break
-PYEOF
-  )
-  if [[ -n "${mounted}" ]]; then
-    printf '%s' "${SHARED_DIR}"
-  else
-    mkdir -p "${SANDBOX}/unmounted-${step_name}"
-    printf '%s' "${SANDBOX}/unmounted-${step_name}"
-  fi
 }
 
 resolve_step_env_nul() {
@@ -70,12 +39,9 @@ resolve_step_env_nul() {
   SCENARIO_ALLOW_LANE_DOWNGRADE="${SCENARIO_ALLOW_LANE_DOWNGRADE}" \
   SCENARIO_GITHUB_TOKEN="${SCENARIO_GITHUB_TOKEN}" \
   SCENARIO_GITHUB_USERNAME="${SCENARIO_GITHUB_USERNAME}" \
-  SCENARIO_SMARTSHEET_TOKEN="${SCENARIO_SMARTSHEET_TOKEN}" \
-  SCENARIO_SHEET_ID="${SCENARIO_SHEET_ID}" \
   SCENARIO_WEBHOOK_URL="${SCENARIO_WEBHOOK_URL}" \
   UNSET_GITHUB_TOKEN="${UNSET_GITHUB_TOKEN}" \
   UNSET_GITHUB_USERNAME="${UNSET_GITHUB_USERNAME}" \
-  UNSET_SMARTSHEET_SECRET="${UNSET_SMARTSHEET_SECRET}" \
   UNSET_WEBHOOK_URL="${UNSET_WEBHOOK_URL}" \
   python3 - "${EXTRACTED_DIR}/pipeline-wiring.json" "${task_name}" "${step_name}" <<'PYEOF'
 import json, os, re, sys
@@ -139,16 +105,12 @@ else:
 
 secrets = {
     "cnv-ci-release-token": {},
-    "smartsheets": {},
     "slack-cnv-ci-release": {},
 }
 if os.environ.get("UNSET_GITHUB_TOKEN") != "1":
     secrets["cnv-ci-release-token"]["github_token"] = os.environ["SCENARIO_GITHUB_TOKEN"]
 if os.environ.get("UNSET_GITHUB_USERNAME") != "1":
     secrets["cnv-ci-release-token"]["github_username"] = os.environ["SCENARIO_GITHUB_USERNAME"]
-if os.environ.get("UNSET_SMARTSHEET_SECRET") != "1":
-    secrets["smartsheets"]["token"] = os.environ["SCENARIO_SMARTSHEET_TOKEN"]
-    secrets["smartsheets"]["SheetId"] = os.environ["SCENARIO_SHEET_ID"]
 if os.environ.get("UNSET_WEBHOOK_URL") != "1":
     secrets["slack-cnv-ci-release"]["cnv-ci-release"] = os.environ["SCENARIO_WEBHOOK_URL"]
 
@@ -213,20 +175,17 @@ load_step_env() {
 
 run_step_get_info() {
   GET_INFO_EXIT=0
-  local step_shared_dir
-  step_shared_dir="$(resolve_step_shared_dir "get-info" "get-info")"
   set +e
   {
     (
       unset SNAPSHOT CNV_VERSION RELEASEPLAN_ID ENVIRONMENT RELEASE DEBUG \
         PIPELINERUN_NAME PIPELINERUN_NS PIPELINE_NAME ALLOWED_GIT_REPO_RE ALLOW_LANE_DOWNGRADE \
-        github_token github_username SMARTSHEET_TOKEN SHEET_ID WEBHOOK_URL
+        github_token github_username WEBHOOK_URL
       export PATH="${SANDBOX}/bin:${PATH}"
       export SANDBOX="${SANDBOX}"
       export BARE_FBC_REPO="${BARE_FBC_REPO}"
       export BARE_PAYLOAD_REPO="${BARE_PAYLOAD_REPO}"
       export TEKTON_RESULTS_DIR="${TEKTON_RESULTS_DIR}"
-      export SHARED_DIR="${step_shared_dir}"
       export GIT_CONFIG_GLOBAL="${GIT_CONFIG_GLOBAL}"
       export GIT_CONFIG_NOSYSTEM="1"
       export HOME="${SANDBOX}/home"
@@ -234,51 +193,14 @@ run_step_get_info() {
 
       load_step_env "get-info" "get-info" || exit 1
 
-      unset GETINFO_STEP_BUDGET_SECS SMARTSHEET_STEP_BUDGET_SECS SMARTSHEET_BUDGET_SECS
+      unset GETINFO_STEP_BUDGET_SECS
       if [[ -n "${SCENARIO_GETINFO_STEP_BUDGET_SECS}" ]]; then
         export GETINFO_STEP_BUDGET_SECS="${SCENARIO_GETINFO_STEP_BUDGET_SECS}"
-      fi
-      if [[ -n "${SCENARIO_SMARTSHEET_BUDGET_SECS}" ]]; then
-        export SMARTSHEET_BUDGET_SECS="${SCENARIO_SMARTSHEET_BUDGET_SECS}"
       fi
 
       bash "${EXTRACTED_DIR}/step-get-info.sh"
     ) > "${SANDBOX}/get-info.log" 2>&1
     GET_INFO_EXIT=$?
-  } 2>/dev/null
-  set -e
-}
-
-run_step_update_smartsheet() {
-  UPDATE_SMARTSHEET_EXIT=0
-  local step_shared_dir
-  step_shared_dir="$(resolve_step_shared_dir "get-info" "update-smartsheet")"
-  set +e
-  {
-    (
-      unset SNAPSHOT CNV_VERSION RELEASEPLAN_ID ENVIRONMENT RELEASE DEBUG \
-        PIPELINERUN_NAME PIPELINERUN_NS PIPELINE_NAME ALLOWED_GIT_REPO_RE ALLOW_LANE_DOWNGRADE \
-        github_token github_username SMARTSHEET_TOKEN SHEET_ID WEBHOOK_URL
-      export PATH="${SANDBOX}/bin:${PATH}"
-      export SANDBOX="${SANDBOX}"
-      export TEKTON_RESULTS_DIR="${TEKTON_RESULTS_DIR}"
-      export SHARED_DIR="${step_shared_dir}"
-      export HOME="${SANDBOX}/home"
-      export TMPDIR="${SANDBOX}/tmp"
-
-      load_step_env "get-info" "update-smartsheet" || exit 1
-
-      unset GETINFO_STEP_BUDGET_SECS SMARTSHEET_STEP_BUDGET_SECS SMARTSHEET_BUDGET_SECS
-      if [[ -n "${SCENARIO_SMARTSHEET_STEP_BUDGET_SECS}" ]]; then
-        export SMARTSHEET_STEP_BUDGET_SECS="${SCENARIO_SMARTSHEET_STEP_BUDGET_SECS}"
-      fi
-      if [[ -n "${SCENARIO_SMARTSHEET_BUDGET_SECS}" ]]; then
-        export SMARTSHEET_BUDGET_SECS="${SCENARIO_SMARTSHEET_BUDGET_SECS}"
-      fi
-
-      bash "${EXTRACTED_DIR}/step-update-smartsheet.sh"
-    ) > "${SANDBOX}/update-smartsheet.log" 2>&1
-    UPDATE_SMARTSHEET_EXIT=$?
   } 2>/dev/null
   set -e
 }
@@ -293,7 +215,7 @@ run_finally_slack() {
     (
       unset SNAPSHOT CNV_VERSION RELEASEPLAN_ID ENVIRONMENT RELEASE DEBUG \
         PIPELINERUN_NAME PIPELINERUN_NS PIPELINE_NAME ALLOWED_GIT_REPO_RE ALLOW_LANE_DOWNGRADE \
-        github_token github_username SMARTSHEET_TOKEN SHEET_ID WEBHOOK_URL
+        github_token github_username WEBHOOK_URL
       export PATH="${SANDBOX}/bin:${PATH}"
       export SANDBOX="${SANDBOX}"
       export HOME="${SANDBOX}/home"
@@ -322,18 +244,6 @@ curl_call_count() {
   else
     echo "0"
   fi
-}
-
-smartsheet_put_count() {
-  if [[ -f "${SANDBOX}/smartsheet-puts.jsonl" ]]; then
-    wc -l < "${SANDBOX}/smartsheet-puts.jsonl" | tr -d ' '
-  else
-    echo "0"
-  fi
-}
-
-last_smartsheet_put() {
-  tail -n 1 "${SANDBOX}/smartsheet-puts.jsonl" 2>/dev/null || true
 }
 
 slack_post_count() {

@@ -61,7 +61,6 @@ def extract_task_wiring(task_obj):
 get_info_task = next((t for t in (spec.get("tasks") or []) if t.get("name") == "get-info"), {})
 ts_steps = ((get_info_task.get("taskSpec") or {}).get("steps") or [])
 step_gi = next((s for s in ts_steps if s.get("name") == "get-info"), {})
-step_us = next((s for s in ts_steps if s.get("name") == "update-smartsheet"), {})
 
 finally_tasks = spec.get("finally") or []
 slack_task = next((t for t in finally_tasks if t.get("name") == "slack-webhook-notification"), {})
@@ -69,7 +68,6 @@ slack_steps = ((slack_task.get("taskSpec") or {}).get("steps") or [])
 step_sl = slack_steps[0] if slack_steps else {}
 
 write_step_script("step-get-info", step_gi)
-write_step_script("step-update-smartsheet", step_us)
 write_step_script("step-slack", step_sl)
 
 wiring = {

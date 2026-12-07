@@ -4,20 +4,20 @@
 scenario_t7_and_t7b_versions_and_golden_parity() {
   begin_scenario "T-7: Given 7 valid version shapes, 3 invalid shapes, 4 valid vs 2 invalid channels, and index_image scalar vs map"
 
-  # 7 valid shapes: cnv_ver|bundle_ver|channel|exp_dir_ver|exp_rhel|exp_first|exp_bid
+  # 7 valid shapes: cnv_ver|bundle_ver|channel|exp_dir_ver|exp_rhel|exp_first
   local specs=(
-    "v4.12|v4.12.39-9|stable|v4-12|null|false|v4.12.39-9"
-    "v4.20|v4.20.8-rhel9.47|stable|v4-20|rhel9|false|v4.20.8.rhel9-47"
-    "v5.0|v5.0.0.rhel9-119|stable|v5-0|rhel9|true|v5.0.0.rhel9-119"
-    "v4.20|v4.99.0-12|dev-preview|v4-99|null|true|v4.99.0-12"
-    "v4.20|v4.99.0-rhel9.2559|dev-preview|v4-99|rhel9|true|v4.99.0.rhel9-2559"
-    "v5.0|v5.99.0.rhel10-3|nightly|v5-99|rhel10|true|v5.99.0.rhel10-3"
-    "v5.0|v5.0.0-1|candidate|v5-0|null|true|v5.0.0-1"
+    "v4.12|v4.12.39-9|stable|v4-12|null|false"
+    "v4.20|v4.20.8-rhel9.47|stable|v4-20|rhel9|false"
+    "v5.0|v5.0.0.rhel9-119|stable|v5-0|rhel9|true"
+    "v4.20|v4.99.0-12|dev-preview|v4-99|null|true"
+    "v4.20|v4.99.0-rhel9.2559|dev-preview|v4-99|rhel9|true"
+    "v5.0|v5.99.0.rhel10-3|nightly|v5-99|rhel10|true"
+    "v5.0|v5.0.0-1|candidate|v5-0|null|true"
   )
 
-  local entry cnv_v b_ver ch exp_dir exp_rhel exp_first exp_bid sha rel_path p_yaml
+  local entry cnv_v b_ver ch exp_dir exp_rhel exp_first sha rel_path p_yaml
   for entry in "${specs[@]}"; do
-    IFS='|' read -r cnv_v b_ver ch exp_dir exp_rhel exp_first exp_bid <<< "${entry}"
+    IFS='|' read -r cnv_v b_ver ch exp_dir exp_rhel exp_first <<< "${entry}"
     setup_sandbox "t7_valid_${b_ver//[^A-Za-z0-9]/_}"
     reset_driver_knobs
     SCENARIO_CNV_VERSION="${cnv_v}"
@@ -39,14 +39,6 @@ scenario_t7_and_t7b_versions_and_golden_parity() {
       assert_eq "T-7 (${b_ver}) firstRelease is YAML bool" "!!bool" "$(yq -r '.firstRelease | type' <<< "${p_yaml}")"
     else
       fail "T-7 (${b_ver}) missing payload at ${rel_path}"
-    fi
-
-    if [[ -f "${SHARED_DIR}/smartsheet-lib.sh" ]]; then
-      local norm_bid=""
-      norm_bid="$(bash -c 'source "$1" && smartsheet_normalize_bundle_id "$2"' _ "${SHARED_DIR}/smartsheet-lib.sh" "${b_ver}" 2>/dev/null || true)"
-      assert_eq "T-7 (${b_ver}) BundleID=${exp_bid}" "${exp_bid}" "${norm_bid}"
-    else
-      fail "T-7 (${b_ver}) smartsheet-lib.sh missing in SHARED_DIR"
     fi
   done
 
@@ -174,7 +166,7 @@ scenario_t7_and_t7b_versions_and_golden_parity() {
 }
 
 scenario_t8_idempotent_production_rerun() {
-  begin_scenario "T-8: Given production rerun with zero git diff, push skips with WARN and Smartsheet still heals"
+  begin_scenario "T-8: Given production rerun with zero git diff, push skips with WARN and preserves results"
 
   setup_sandbox "t8_idempotent_rerun"
   reset_driver_knobs
@@ -191,24 +183,20 @@ scenario_t8_idempotent_production_rerun() {
   sha_after_first="$("${REAL_GIT}" -C "${BARE_PAYLOAD_REPO}" rev-parse main)"
 
   # Reset results & request logs for rerun against identical BARE_PAYLOAD_REPO
-  rm -rf "${TEKTON_RESULTS_DIR}" "${SHARED_DIR}"
-  mkdir -p "${TEKTON_RESULTS_DIR}" "${SHARED_DIR}"
-  : > "${SANDBOX}/smartsheet-puts.jsonl"
+  rm -rf "${TEKTON_RESULTS_DIR}"
+  mkdir -p "${TEKTON_RESULTS_DIR}"
   : > "${SANDBOX}/git-ops.log"
 
   run_step_get_info
-  run_step_update_smartsheet
   local sha_after_second
   sha_after_second="$("${REAL_GIT}" -C "${BARE_PAYLOAD_REPO}" rev-parse main)"
 
   assert_eq "T-8 rerun get-info exits 0" "0" "${GET_INFO_EXIT}"
-  assert_eq "T-8 rerun update-smartsheet exits 0" "0" "${UPDATE_SMARTSHEET_EXIT}"
   assert_contains "T-8 logs Payload already up to date" "Payload already up to date" "$(cat "${SANDBOX}/get-info.log")"
   assert_contains "T-8 logs === WARNINGS" "=== WARNINGS" "$(cat "${SANDBOX}/get-info.log")"
   assert_eq "T-8 zero new git commits on rerun" "${sha_after_first}" "${sha_after_second}"
   assert_result_eq "T-8 preserves hco-bundle-version" "hco-bundle-version" "v5.0.0.rhel9-119"
-  assert_result_eq "T-8 Smartsheet heals to updated" "smartsheet-status" "updated"
-  assert_eq "T-8 Smartsheet PUT executed" "1" "$(smartsheet_put_count)"
+  assert_result_eq "T-8 preserves channel" "channel" "stable"
 }
 
 scenario_t9_push_race_retries_and_headroom() {
@@ -367,7 +355,6 @@ PYEOF
   set +e
   (
     export TEKTON_RESULTS_DIR="${TEKTON_RESULTS_DIR}"
-    export SHARED_DIR="${SHARED_DIR}"
     SCRIPT_START=$(date +%s)
     STEP_DEADLINE=$(( SCRIPT_START + 4 ))
     ACTION_LOG=()
@@ -463,22 +450,18 @@ PYEOF
 }
 
 scenario_t10_and_t10b_secret_hygiene_and_askpass() {
-  begin_scenario "T-10: Given DEBUG=true and all 4 secrets (+ glob chars & curl error), zero secrets or sheet rows leak"
+  begin_scenario "T-10: Given DEBUG=true and secrets (+ glob chars), zero secrets leak"
 
   local sec_gh="secret_tok_123"
-  local sec_sm="sm_tok_456"
-  local sec_sm_glob="sm_tok_[0-9]*?"
-  local sec_sheet="9876543210987654"
+  local sec_gh_glob="ghp_tok_[0-9]*?"
   local sec_wh="https://hooks.example/secret_wh_789"
   local sec_wh_id="secret_wh_789"
 
-  # Run A: valid stage run (exercises git clone/push + smartsheet-lib heredoc + update-smartsheet curl)
+  # Run A: valid stage run (exercises git clone/push under DEBUG=true)
   setup_sandbox "t10_debug_stage"
   reset_driver_knobs
   SCENARIO_DEBUG="true"
   SCENARIO_GITHUB_TOKEN="${sec_gh}"
-  SCENARIO_SMARTSHEET_TOKEN="${sec_sm}"
-  SCENARIO_SHEET_ID="${sec_sheet}"
   SCENARIO_WEBHOOK_URL="${sec_wh}"
   local sha
   sha="$(seed_fbc_commit "${GOLDEN_CNV_VERSION}" "${GOLDEN_CHANNEL}" "${GOLDEN_IMAGE_SHA}" "${GOLDEN_BUNDLE_VERSION}" "${GOLDEN_BUNDLE_URL}")"
@@ -486,19 +469,14 @@ scenario_t10_and_t10b_secret_hygiene_and_askpass() {
   write_release_fixtures "${GOLDEN_RELEASE_ID}" "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_RELEASEPLAN_ID}" "${GOLDEN_CNV_VERSION}" "True" "${GOLDEN_INDEX_IMAGE}" "keyed"
 
   run_step_get_info
-  run_step_update_smartsheet
   local box_a="${SANDBOX}"
   local gi_a_exit="${GET_INFO_EXIT}"
-  local puts_a
-  puts_a="$(smartsheet_put_count)"
 
-  # Run B: managed failure run (exercises get-info Smartsheet + slack webhook curl under DEBUG=true)
+  # Run B: managed failure run (exercises slack webhook curl under DEBUG=true)
   setup_sandbox "t10_debug_failed"
   reset_driver_knobs
   SCENARIO_DEBUG="true"
   SCENARIO_GITHUB_TOKEN="${sec_gh}"
-  SCENARIO_SMARTSHEET_TOKEN="${sec_sm_glob}"
-  SCENARIO_SHEET_ID="${sec_sheet}"
   SCENARIO_WEBHOOK_URL="${sec_wh}"
   sha="$(seed_fbc_commit "${GOLDEN_CNV_VERSION}" "${GOLDEN_CHANNEL}" "${GOLDEN_IMAGE_SHA}" "${GOLDEN_BUNDLE_VERSION}" "${GOLDEN_BUNDLE_URL}")"
   write_snapshot_fixture "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_APPLICATION}" "${GOLDEN_COMPONENT}" "${GOLDEN_FBC_FRAGMENT}" "${FIXTURE_FBC_REPO_URL}" "${sha}"
@@ -510,23 +488,10 @@ scenario_t10_and_t10b_secret_hygiene_and_askpass() {
   local b_slack_posts
   b_slack_posts="$(slack_post_count)"
 
-  # Run C: forced Smartsheet curl error + direct record_error glob-metacharacter redaction under DEBUG=true (CR-M2)
-  setup_sandbox "t10_debug_curl_and_glob_redact"
+  # Run C: direct record_error glob-metacharacter redaction under DEBUG=true (CR-M2)
+  setup_sandbox "t10_debug_glob_redact"
   reset_driver_knobs
-  SCENARIO_DEBUG="true"
-  SCENARIO_GITHUB_TOKEN="${sec_gh}"
-  SCENARIO_SMARTSHEET_TOKEN="${sec_sm_glob}"
-  SCENARIO_SHEET_ID="${sec_sheet}"
-  SCENARIO_WEBHOOK_URL="${sec_wh}"
-  SCENARIO_SMARTSHEET_BUDGET_SECS="5"
-  sha="$(seed_fbc_commit "${GOLDEN_CNV_VERSION}" "${GOLDEN_CHANNEL}" "${GOLDEN_IMAGE_SHA}" "${GOLDEN_BUNDLE_VERSION}" "${GOLDEN_BUNDLE_URL}")"
-  write_snapshot_fixture "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_APPLICATION}" "${GOLDEN_COMPONENT}" "${GOLDEN_FBC_FRAGMENT}" "${FIXTURE_FBC_REPO_URL}" "${sha}"
-  write_release_fixtures "${GOLDEN_RELEASE_ID}" "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_RELEASEPLAN_ID}" "${GOLDEN_CNV_VERSION}" "False" "" "empty" "timeout_attempts" "Failed"
-
-  MOCK_CURL_STDERR_LEAK_PROBE="1" run_step_get_info
   local box_c="${SANDBOX}"
-  local c_curls
-  c_curls="$(curl_call_count)"
 
   extract_step_functions_and_traps "${EXTRACTED_DIR}/step-get-info.sh" "${box_c}/funcs.sh" "${box_c}/traps.sh"
   mkdir -p "${box_c}/glob-results"
@@ -534,20 +499,18 @@ scenario_t10_and_t10b_secret_hygiene_and_askpass() {
     export TEKTON_RESULTS_DIR="${box_c}/glob-results"
     ERROR_LOG=()
     FINAL_EXIT_CODE=""
-    github_token="${sec_gh}"
-    SMARTSHEET_TOKEN="${sec_sm_glob}"
-    SHEET_ID="${sec_sheet}"
+    github_token="${sec_gh_glob}"
     source "${box_c}/funcs.sh"
     set -x
     record_error "probe record_error xtrace suppression"
     { set +x; } 2>/dev/null
     ERROR_LOG=()
-    record_error "Smartsheet failure tok=${sec_sm_glob}"
+    record_error "Git failure tok=${sec_gh_glob}"
   ) > "${box_c}/glob-redact.log" 2>&1
   local glob_es
   glob_es="$(cat "${box_c}/glob-results/error-summary" 2>/dev/null || true)"
   assert_contains "T-10 glob-char secret redacted to [REDACTED] in error-summary" "[REDACTED]" "${glob_es}"
-  assert_not_contains "T-10 glob-char secret not left raw in error-summary" "${sec_sm_glob}" "${glob_es}"
+  assert_not_contains "T-10 glob-char secret not left raw in error-summary" "${sec_gh_glob}" "${glob_es}"
 
   # Run D: kubelet $(WEBHOOK_URL) expansion attempt in SNAPSHOT param for finally.slack (CR-H2)
   setup_sandbox "t10_kubelet_var_expansion"
@@ -560,38 +523,24 @@ scenario_t10_and_t10b_secret_hygiene_and_askpass() {
   d_slack_posts="$(slack_post_count)"
 
   assert_eq "T-10 stage get-info executed cleanly" "0" "${gi_a_exit}"
-  assert_eq "T-10 stage update-smartsheet executed PUT" "1" "${puts_a}"
   assert_eq "T-10 captured .git/config exists" "true" "$([[ -s "${box_a}/captured-git-config" ]] && echo true || echo false)"
   assert_eq "T-10 slack executed POST" "1" "${b_slack_posts}"
-  if (( c_curls >= 1 )); then
-    pass "T-10 curl leak-probe executed >=1 Smartsheet call (${c_curls})"
-  else
-    fail "T-10 curl leak-probe executed 0 Smartsheet calls"
-  fi
   assert_eq "T-10 kubelet expansion probe executed 1 Slack POST" "1" "${d_slack_posts}"
   assert_contains "T-10 kubelet expansion probe kept literal \$(WEBHOOK_URL)" '$(WEBHOOK_URL)' "$(cat "${box_d}/slack-posts.jsonl" 2>/dev/null || true)"
 
   local leaked=0 s target
-  for s in "${sec_gh}" "${sec_sm}" "${sec_sm_glob}" "${sec_wh_id}" "${sec_sheet}"; do
+  for s in "${sec_gh}" "${sec_gh_glob}" "${sec_wh_id}"; do
     for target in \
-      "${box_a}/captured-git-config" "${box_a}/shared" "${box_a}/results" "${box_a}/get-info.log" "${box_a}/update-smartsheet.log" \
-      "${box_b}/shared" "${box_b}/results" "${box_b}/get-info.log" "${box_b}/slack.log" "${box_b}/slack-posts.jsonl" \
-      "${box_c}/shared" "${box_c}/results" "${box_c}/get-info.log" "${box_c}/glob-results" "${box_c}/glob-redact.log" \
+      "${box_a}/captured-git-config" "${box_a}/results" "${box_a}/get-info.log" \
+      "${box_b}/results" "${box_b}/get-info.log" "${box_b}/slack.log" "${box_b}/slack-posts.jsonl" \
+      "${box_c}/glob-results" "${box_c}/glob-redact.log" \
       "${box_d}/slack.log" "${box_d}/slack-posts.jsonl"; do
       if [[ -e "${target}" ]] && grep -rnqF "${s}" "${target}" 2>/dev/null; then
         leaked=1
       fi
     done
   done
-  assert_eq "T-10 zero matches for all 4 secrets (+ glob token & SHEET_ID) across git/shared/results/logs" "0" "${leaked}"
-
-  local rows_dumped=0 log_f
-  for log_f in "${box_a}/get-info.log" "${box_a}/update-smartsheet.log" "${box_b}/get-info.log"; do
-    if [[ -f "${log_f}" ]] && grep -Fq '"rows"' "${log_f}" 2>/dev/null; then
-      rows_dumped=1
-    fi
-  done
-  assert_eq "T-10 zero '\"rows\"' JSON sheet dumps in DEBUG=true logs" "0" "${rows_dumped}"
+  assert_eq "T-10 zero matches for all secrets (+ glob token) across git/results/logs" "0" "${leaked}"
 
   local tok_flags
   tok_flags="$(grep -c -- '--token' "${PIPELINE_FILE}" 2>/dev/null || true)"

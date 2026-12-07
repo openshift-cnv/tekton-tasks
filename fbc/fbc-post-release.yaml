@@ -1,36 +1,28 @@
 # fbc/fbc-post-release.yaml
 # @ai-rules:
-# 1. [Pattern]: Initialize all 10 /tekton/results/* files upfront before any error exit;
+# 1. [Pattern]: Initialize all 9 /tekton/results/* files upfront before any error exit;
 #    execution_summary() and on_err() MUST capture local script_exit_code=$? / local rc=$? on line 1
-#    BEFORE `{ set +x; } 2>/dev/null`; step timeouts (10m/3m inside task 30m) ensure Tekton's
-#    entrypoint flushes results to finally.notify-datadog on step timeout while giving 17m Pod Pending margin.
-# 2. [Pattern]: step-update-smartsheet sets onError: continue to absorb non-zero script exits while
-#    its 90s internal SMARTSHEET_DEADLINE inside the 180s step timeout prevents DeadlineExceeded.
-# 3. [Gotcha]: Multiple `when` entries under the same task are AND-ed; finally.slack-webhook-notification
+#    BEFORE `{ set +x; } 2>/dev/null`; step timeout (10m inside task 30m) ensures Tekton's
+#    entrypoint flushes results to finally.notify-datadog on step timeout while giving 20m Pod Pending margin.
+# 2. [Gotcha]: Multiple `when` entries under the same task are AND-ed; finally.slack-webhook-notification
 #    (timeout: 3m, fail-safe FINAL_EXIT_CODE=0) gates solely on `tasks.status in ["Failed"]` (skipped
 #    natively on dummy-bundle exit 0) and queries OS-`timeout`-wrapped kubectl TaskRun List (.type == "Succeeded")
 #    + K8S_NAME_RE-validated `--` Snapshot/Release hybrid fallback; never pass `--request-timeout` on bare
 #    in-cluster `kubectl` (triggers `kubectl v1.27.2` `kubernetes#118361` `localhost:8080` InClusterConfig bypass).
-# 4. [Constraint]: Kubernetes caps each step container's /dev/termination-log (Tekton results) at 4096B
+# 3. [Constraint]: Kubernetes caps each step container's /dev/termination-log (Tekton results) at 4096B
 #    (error-summary <200 chars), while Tekton place-scripts base64-encodes inline script: blocks into
 #    init-container argv subject to Linux MAX_ARG_STRLEN (128 KiB; combined raw step scripts <65536B);
 #    error-first pure-ASCII === WARNINGS / === ERRORS tail stays <600B inside Datadog's 1500B tail window.
-# 5. [Contract]: Strict all-4 'dummy' skip contract (channel, image, hco-bundle-version, hco-bundle-url
+# 4. [Contract]: Strict all-4 'dummy' skip contract (channel, image, hco-bundle-version, hco-bundle-url
 #    all equal 'dummy'); real bundles require anchored registry/repo@sha256: digest, https:// or schemaless
 #    OCI tag/@sha256: hco-bundle-url, and one of 4 channels (candidate, stable, dev-preview, nightly).
 #    Konflux EC owns commit provenance while allowed_git_repo_re enforces Snapshot git repo URL hygiene;
 #    Attempt-1+ payload lane downgrade guard fails closed unless task-local allow_lane_downgrade="true".
-# 6. [Architecture]: Transitional Smartsheet touchpoints are fenced with
-#    `# --- BEGIN/END TRANSITIONAL SMARTSHEET (J8: VMER-53 / VMER-1822) ---` for pre-mid-Jan 2027 removal;
-#    ${SHARED_DIR}/smartsheet-lib.sh via taskSpec.volumes (shared-data emptyDir) defines 2-phase Smartsheet
-#    L2 ownership (FBC Stage/Prod, Run, Channel written by report-fbc-build-status.yaml on build and updated
-#    by fbc-post-release.yaml on release failure or Succeeded retry self-healing via canonical bundle-derived
-#    vX.Y L0 lookup and `| last` exact BundleID match, zero fallback).
-# 7. [Security]: finally.notify-datadog (onError: continue) is pinned to b9392e9cbb31fd9d9ed87296d6d92881311410a7
+# 5. [Security]: finally.notify-datadog (onError: continue) is pinned to b9392e9cbb31fd9d9ed87296d6d92881311410a7
 #    (v1.1, VMER-2649, where PARAM_TAGS env: and kctl() _xt xtrace suppression are active; keep 0 debug params).
 #    Bind all Tekton params/context via env: (0 envFrom), place all optional: true secretKeyRef entries strictly
 #    AFTER all value: entries to prevent kubelet $(VAR) secret expansion, and guard secrets with GIT_ASKPASS,
-#    _xt, and quoted "${tok}" redaction.
+#    _xt, and quoted "${tok}" redaction (cnv-ci-release-token, slack-cnv-ci-release).
 ---
 apiVersion: tekton.dev/v1
 kind: Pipeline
@@ -92,9 +84,6 @@ spec:
             type: string
             default: "false"
             description: Opt-in override ("true") permitting intentional payload lane version rollbacks
-        volumes:
-          - name: shared-data
-            emptyDir: {}
         results:
           - name: channel
             description: Release channel (candidate, stable, dev-preview, or nightly)
@@ -112,17 +101,12 @@ spec:
             description: '"release-failed" when ManagedPipelineProcessed != True, else "release-not-failed"; exported to Datadog tags and Slack failure header classification'
           - name: skip-reason
             description: Skip reason ("none" or "dummy-bundle")
-          - name: smartsheet-status
-            description: Smartsheet update status enum for Datadog observability
           - name: error-summary
             description: 'Sanitized single-line failure summary (<200 chars) surfaced as Slack *Reason:*; Datadog scrapes the <600B pure-ASCII stdout tail'
         steps:
           - name: get-info
             image: quay.io/konflux-ci/release-service-utils@sha256:d9c43a6cae7e5531652feeddf28f88505492a907e2ec1092a622ad99bde5a415
             timeout: "10m"
-            volumeMounts:
-              - name: shared-data
-                mountPath: /var/shared
             env:
               - name: SNAPSHOT
                 value: "$(params.SNAPSHOT)"
@@ -154,18 +138,6 @@ spec:
                     name: cnv-ci-release-token
                     key: github_username
                     optional: true
-              - name: SMARTSHEET_TOKEN
-                valueFrom:
-                  secretKeyRef:
-                    name: smartsheets
-                    key: token
-                    optional: true
-              - name: SHEET_ID
-                valueFrom:
-                  secretKeyRef:
-                    name: smartsheets
-                    key: SheetId
-                    optional: true
             script: |
               #!/usr/bin/env bash
 
@@ -173,14 +145,12 @@ spec:
               # EXECUTION LAYER - Fail-fast non-masking wrapper
               # ============================================================
               TEKTON_RESULTS_DIR="${TEKTON_RESULTS_DIR:-/tekton/results}"
-              SHARED_DIR="${SHARED_DIR:-/var/shared}"
               SCRIPT_START=$(date +%s)
               STEP_DEADLINE=$(( SCRIPT_START + ${GETINFO_STEP_BUDGET_SECS:-510} ))
               declare -a ACTION_LOG=()
               declare -a WARN_LOG=()
               declare -a ERROR_LOG=()
               FINAL_EXIT_CODE=""
-              SMARTSHEET_STATUS="not-applicable"
               ASKPASS_SCRIPT=""
               gitfbcdir=""
               gitpayloaddir=""
@@ -200,12 +170,6 @@ spec:
                 if [[ -n "${github_token:+x}" && -n "${github_token}" ]]; then
                   msg="${msg//"${github_token}"/[REDACTED]}"
                 fi
-                if [[ -n "${SMARTSHEET_TOKEN:+x}" && -n "${SMARTSHEET_TOKEN}" ]]; then
-                  msg="${msg//"${SMARTSHEET_TOKEN}"/[REDACTED]}"
-                fi
-                if [[ -n "${SHEET_ID:+x}" && -n "${SHEET_ID}" ]]; then
-                  msg="${msg//"${SHEET_ID}"/[REDACTED]}"
-                fi
                 msg=$(printf '%s' "${msg}" | tr '\r\n' '  ')
                 echo "WARN: ${msg}"
                 WARN_LOG+=("${msg}")
@@ -221,12 +185,6 @@ spec:
                 local msg="$*"
                 if [[ -n "${github_token:+x}" && -n "${github_token}" ]]; then
                   msg="${msg//"${github_token}"/[REDACTED]}"
-                fi
-                if [[ -n "${SMARTSHEET_TOKEN:+x}" && -n "${SMARTSHEET_TOKEN}" ]]; then
-                  msg="${msg//"${SMARTSHEET_TOKEN}"/[REDACTED]}"
-                fi
-                if [[ -n "${SHEET_ID:+x}" && -n "${SHEET_ID}" ]]; then
-                  msg="${msg//"${SHEET_ID}"/[REDACTED]}"
                 fi
                 msg=$(printf '%s' "${msg}" | tr '\r\n' '  ' | tr -d ',')
                 msg="${msg:0:190}"
@@ -353,9 +311,6 @@ spec:
                   if [[ -z "${cur_err_summary}" ]]; then
                     write_result "error-summary" "Uncaught failure (exit=${effective_exit})"
                   fi
-                fi
-                if [[ -n "${SMARTSHEET_STATUS:-}" ]]; then
-                  write_result "smartsheet-status" "${SMARTSHEET_STATUS}"
                 fi
                 [[ -n "${ASKPASS_SCRIPT:-}" && -e "${ASKPASS_SCRIPT}" ]] && rm -f "${ASKPASS_SCRIPT}"
                 [[ -n "${gitfbcdir:-}" && -d "${gitfbcdir}" ]] && rm -rf "${gitfbcdir}"
@@ -602,7 +557,7 @@ spec:
 
               set -eo pipefail
 
-              # Upfront 10-result initialization
+              # Upfront 9-result initialization
               write_result "channel" "unknown"
               write_result "environment" "unknown"
               write_result "hco-bundle-version" "unknown"
@@ -611,329 +566,7 @@ spec:
               write_result "release-name" "unknown"
               write_result "release-failed" "release-not-failed"
               write_result "skip-reason" "none"
-              write_result "smartsheet-status" "not-applicable"
               write_result "error-summary" ""
-
-              # --- BEGIN TRANSITIONAL SMARTSHEET (J8: VMER-53 / VMER-1822) ---
-              mkdir -p "${SHARED_DIR}"
-              cat <<'LIB' > "${SHARED_DIR}/smartsheet-lib.sh"
-              # /var/shared/smartsheet-lib.sh
-              smartsheet_normalize_bundle_id() {
-                printf '%s\n' "${1:-}" | sed 's/-\(rhel[0-9]*\)\./.\1-/'
-              }
-
-              smartsheet_col_id() {
-                local cols_json="${1:-}" title="${2:-}" cid=""
-                cid=$(jq -r --arg t "${title}" '[.data[]? | select(.title == $t) | .id] | first // empty' <<< "${cols_json}" 2>/dev/null) || return 1
-                if [[ "${cid}" =~ ^[0-9]+$ ]]; then
-                  printf '%s\n' "${cid}"
-                  return 0
-                fi
-                return 1
-              }
-
-              smartsheet_api_call() {
-                local _xt="false"
-                [[ $- == *x* ]] && _xt="true"
-                { set +x; } 2>/dev/null
-
-                local method="${1:-GET}" endpoint="${2:-}" data="${3:-}" out_var="${4:-}"
-                if [[ -z "${SMARTSHEET_TOKEN:+x}" || -z "${SMARTSHEET_TOKEN:-}" || -z "${SHEET_ID:+x}" || -z "${SHEET_ID:-}" ]]; then
-                  SMARTSHEET_STATUS="warn-missing-secret"
-                  if [[ "${_xt}" == "true" ]]; then set -x; fi
-                  return 1
-                fi
-
-                local rel_path="/sheet"
-                case "${endpoint}" in
-                  */columns) rel_path="/columns" ;;
-                  */rows) rel_path="/rows" ;;
-                  *) rel_path="/sheet" ;;
-                esac
-
-                local max_retries=3 retry_delay=2 i now deadline remaining max_time rc http_code body err_file resp_file
-                deadline="${SMARTSHEET_DEADLINE:-$(( $(date +%s) + ${SMARTSHEET_BUDGET_SECS:-90} ))}"
-
-                for (( i = 1; i <= max_retries; i++ )); do
-                  now=$(date +%s)
-                  remaining=$(( deadline - now ))
-                  if (( remaining <= 2 )); then
-                    echo "WARN: Smartsheet deadline exhausted (${remaining}s remaining)" >&2
-                    SMARTSHEET_STATUS="warn-api-error"
-                    if [[ "${_xt}" == "true" ]]; then set -x; fi
-                    return 1
-                  fi
-                  max_time=$(( remaining - 1 < 25 ? remaining - 1 : 25 ))
-
-                  resp_file=$(mktemp) || { if [[ "${_xt}" == "true" ]]; then set -x; fi; return 1; }
-                  err_file=$(mktemp) || { rm -f "${resp_file}"; if [[ "${_xt}" == "true" ]]; then set -x; fi; return 1; }
-
-                  local -a curl_args=(
-                    -sS --max-time "${max_time}"
-                    -o "${resp_file}" -w "%{http_code}"
-                    -X "${method}"
-                    "https://api.smartsheet.com/2.0${endpoint}"
-                    -H "Authorization: Bearer ${SMARTSHEET_TOKEN}"
-                    -H "Content-Type: application/json"
-                  )
-                  if [[ -n "${data}" ]]; then
-                    curl_args+=(-d "${data}")
-                  fi
-
-                  rc=0
-                  http_code=$(curl "${curl_args[@]}" 2>"${err_file}") || rc=$?
-                  body=$(cat "${resp_file}" 2>/dev/null || true)
-                  if [[ "${rc}" -ne 0 ]]; then
-                    local curl_err=""
-                    curl_err=$(tr '\r\n' '  ' < "${err_file}" 2>/dev/null || true)
-                    if [[ -n "${SMARTSHEET_TOKEN:+x}" && -n "${SMARTSHEET_TOKEN}" ]]; then
-                      curl_err="${curl_err//"${SMARTSHEET_TOKEN}"/[REDACTED]}"
-                    fi
-                    if [[ -n "${SHEET_ID:+x}" && -n "${SHEET_ID}" ]]; then
-                      curl_err="${curl_err//"${SHEET_ID}"/[REDACTED]}"
-                    fi
-                    echo "WARN: Smartsheet curl error rc=${rc} on ${method} ${rel_path}: ${curl_err}" >&2
-                    http_code="000"
-                  fi
-                  rm -f "${resp_file}" "${err_file}"
-
-                  case "${http_code}" in
-                    200|201)
-                      if [[ -n "${out_var}" ]]; then
-                        printf -v "${out_var}" '%s' "${body}"
-                      else
-                        printf '%s\n' "${body}"
-                      fi
-                      if [[ "${_xt}" == "true" ]]; then set -x; fi
-                      return 0
-                      ;;
-                    429|5[0-9][0-9]|000)
-                      echo "WARN: Smartsheet transient HTTP ${http_code} on ${method} ${rel_path} (attempt ${i}/${max_retries})" >&2
-                      if (( i < max_retries )); then
-                        now=$(date +%s)
-                        remaining=$(( deadline - now ))
-                        local d=$(( remaining - 2 < retry_delay ? remaining - 2 : retry_delay ))
-                        if (( d > 0 )); then
-                          sleep "${d}"
-                        fi
-                        retry_delay=$(( retry_delay * 2 ))
-                      fi
-                      ;;
-                    4[0-9][0-9])
-                      echo "WARN: Smartsheet non-retryable HTTP ${http_code} on ${method} ${rel_path}" >&2
-                      SMARTSHEET_STATUS="warn-api-error"
-                      if [[ "${_xt}" == "true" ]]; then set -x; fi
-                      return 1
-                      ;;
-                    *)
-                      echo "WARN: Smartsheet unexpected HTTP ${http_code} on ${method} ${rel_path} (attempt ${i}/${max_retries})" >&2
-                      if (( i < max_retries )); then
-                        now=$(date +%s)
-                        remaining=$(( deadline - now ))
-                        local d=$(( remaining - 2 < retry_delay ? remaining - 2 : retry_delay ))
-                        if (( d > 0 )); then
-                          sleep "${d}"
-                        fi
-                        retry_delay=$(( retry_delay * 2 ))
-                      fi
-                      ;;
-                  esac
-                done
-
-                SMARTSHEET_STATUS="warn-api-error"
-                if [[ "${_xt}" == "true" ]]; then set -x; fi
-                return 1
-              }
-
-              smartsheet_find_l2_row() {
-                local sheet_json="${1:-}" ver_key="${2:-}" bid="${3:-}" col_name="${4:-}" col_bid="${5:-}" out_var="${6:-}"
-                if [[ ! "${col_name}" =~ ^[0-9]+$ || ! "${col_bid}" =~ ^[0-9]+$ ]]; then
-                  SMARTSHEET_STATUS="warn-missing-column"
-                  return 1
-                fi
-                local ver_row_id="" app_row_id="" comp_row_id=""
-                ver_row_id=$(jq -r --arg v "${ver_key}" --argjson c "${col_name}" \
-                  '[.rows[]? | select(.parentId == null) | select(.cells[]? | select(.columnId == $c and .value == $v))] | first | .id // empty' \
-                  <<< "${sheet_json}" 2>/dev/null) || return 1
-                if [[ ! "${ver_row_id}" =~ ^[0-9]+$ ]]; then
-                  echo "WARN: Smartsheet L0 version row '${ver_key}' not found" >&2
-                  SMARTSHEET_STATUS="warn-row-not-found"
-                  return 1
-                fi
-
-                app_row_id=$(jq -r --arg app "hco-bundle-registry" --argjson c "${col_name}" --argjson pid "${ver_row_id}" \
-                  '[.rows[]? | select(.parentId == $pid) | select(.cells[]? | select(.columnId == $c and .value == $app))] | first | .id // empty' \
-                  <<< "${sheet_json}" 2>/dev/null) || return 1
-                if [[ ! "${app_row_id}" =~ ^[0-9]+$ ]]; then
-                  echo "WARN: Smartsheet L1 hco-bundle-registry row not found under '${ver_key}'" >&2
-                  SMARTSHEET_STATUS="warn-row-not-found"
-                  return 1
-                fi
-
-                comp_row_id=$(jq -r --arg bid "${bid}" --argjson cb "${col_bid}" --argjson pid "${app_row_id}" \
-                  '[.rows[]? | select(.parentId == $pid) | select(.cells[]? | select(.columnId == $cb and .value == $bid))] | last | .id // empty' \
-                  <<< "${sheet_json}" 2>/dev/null) || return 1
-                if [[ ! "${comp_row_id}" =~ ^[0-9]+$ ]]; then
-                  echo "WARN: Smartsheet L2 row with BundleID '${bid}' not found under '${ver_key}/hco-bundle-registry'" >&2
-                  SMARTSHEET_STATUS="warn-row-not-found"
-                  return 1
-                fi
-
-                if [[ -n "${out_var}" ]]; then
-                  printf -v "${out_var}" '%s' "${comp_row_id}"
-                else
-                  printf '%s\n' "${comp_row_id}"
-                fi
-                return 0
-              }
-
-              _smartsheet_update_release_status_impl() {
-                local mode="${1:-}" env_name="${2:-}" hco_bundle_version="${3:-}" run_name="${4:-}" channel="${5:-}" include_prod_cols="${6:-false}"
-                local display_status="" version_row_key="" bundle_id=""
-
-                case "${mode}" in
-                  succeeded) display_status="Succeeded" ;;
-                  failed)
-                    display_status="Failed"
-                    include_prod_cols="false"
-                    ;;
-                  *)
-                    SMARTSHEET_STATUS="warn-invalid-input"
-                    return 1
-                    ;;
-                esac
-
-                if [[ "${hco_bundle_version}" =~ ^(v[0-9]+\.[0-9]+)\. ]]; then
-                  version_row_key="${BASH_REMATCH[1]}"
-                else
-                  SMARTSHEET_STATUS="warn-invalid-input"
-                  return 1
-                fi
-
-                bundle_id=$(smartsheet_normalize_bundle_id "${hco_bundle_version}")
-
-                local cols_json=""
-                if ! smartsheet_api_call "GET" "/sheets/${SHEET_ID}/columns" "" cols_json; then
-                  return 1
-                fi
-                if ! jq -e 'type == "object" and (.data | type == "array")' <<< "${cols_json}" >/dev/null 2>&1; then
-                  echo "WARN: Smartsheet /columns returned malformed JSON" >&2
-                  return 1
-                fi
-
-                local col_name="" col_bundleid="" col_status="" col_run="" col_channel="" col_prod="" col_date=""
-                local status_title="" run_title="" chan_title=""
-                if [[ "${env_name}" == "production" ]]; then
-                  status_title="FBC Prod"
-                  run_title="FBC Prod Run"
-                  chan_title="FBC Prod Channel"
-                elif [[ "${env_name}" == "stage" ]]; then
-                  status_title="FBC Stage"
-                  run_title="FBC Stage Run"
-                  chan_title="FBC Stage Channel"
-                else
-                  SMARTSHEET_STATUS="warn-invalid-input"
-                  return 1
-                fi
-
-                if ! col_name=$(smartsheet_col_id "${cols_json}" "Name") || \
-                   ! col_bundleid=$(smartsheet_col_id "${cols_json}" "BundleID") || \
-                   ! col_status=$(smartsheet_col_id "${cols_json}" "${status_title}") || \
-                   ! col_run=$(smartsheet_col_id "${cols_json}" "${run_title}"); then
-                  echo "WARN: Smartsheet missing required status/key columns" >&2
-                  SMARTSHEET_STATUS="warn-missing-column"
-                  return 1
-                fi
-
-                col_channel=$(smartsheet_col_id "${cols_json}" "${chan_title}" || true)
-
-                if [[ "${include_prod_cols}" == "true" ]]; then
-                  local prod_title="" date_title=""
-                  case "${channel}" in
-                    candidate)
-                      prod_title="Candidate Prod"
-                      date_title="Candidate Prod Date"
-                      ;;
-                    stable)
-                      prod_title="Stable Prod"
-                      date_title="Stable Prod Date"
-                      ;;
-                    *)
-                      SMARTSHEET_STATUS="warn-invalid-input"
-                      return 1
-                      ;;
-                  esac
-                  if ! col_prod=$(smartsheet_col_id "${cols_json}" "${prod_title}") || \
-                     ! col_date=$(smartsheet_col_id "${cols_json}" "${date_title}"); then
-                    echo "WARN: Smartsheet missing required prod columns (${prod_title}/${date_title})" >&2
-                    SMARTSHEET_STATUS="warn-missing-column"
-                    return 1
-                  fi
-                fi
-
-                local sheet_json=""
-                if ! smartsheet_api_call "GET" "/sheets/${SHEET_ID}" "" sheet_json; then
-                  return 1
-                fi
-                if ! jq -e 'type == "object" and (.rows | type == "array")' <<< "${sheet_json}" >/dev/null 2>&1; then
-                  echo "WARN: Smartsheet /sheet returned malformed JSON" >&2
-                  return 1
-                fi
-
-                local row_id=""
-                if ! smartsheet_find_l2_row "${sheet_json}" "${version_row_key}" "${bundle_id}" "${col_name}" "${col_bundleid}" row_id; then
-                  return 1
-                fi
-
-                local cells_json=""
-                cells_json=$(jq -cn \
-                  --argjson cs "${col_status}" --arg st "${display_status}" \
-                  --argjson cr "${col_run}" --arg rn "${run_name}" \
-                  '[{columnId: $cs, value: $st}, {columnId: $cr, value: $rn}]') || return 1
-
-                if [[ "${col_channel}" =~ ^[0-9]+$ && -n "${channel}" ]]; then
-                  cells_json=$(jq -c --argjson cc "${col_channel}" --arg ch "${channel}" \
-                    '. + [{columnId: $cc, value: $ch}]' <<< "${cells_json}") || return 1
-                fi
-
-                if [[ "${include_prod_cols}" == "true" ]]; then
-                  local ts=""
-                  ts=$(date -Iseconds)
-                  cells_json=$(jq -c --argjson cp "${col_prod}" --argjson cd "${col_date}" --arg dt "${ts}" \
-                    '. + [{columnId: $cp, value: true}, {columnId: $cd, value: $dt}]' <<< "${cells_json}") || return 1
-                fi
-
-                local update_payload="" _put_body=""
-                update_payload=$(jq -cn --argjson rid "${row_id}" --argjson cells "${cells_json}" \
-                  '[{id: $rid, cells: $cells}]') || return 1
-
-                if ! smartsheet_api_call "PUT" "/sheets/${SHEET_ID}/rows" "${update_payload}" _put_body; then
-                  return 1
-                fi
-
-                SMARTSHEET_STATUS="updated"
-                return 0
-              }
-
-              smartsheet_update_release_status() {
-                local _xt="false"
-                [[ $- == *x* ]] && _xt="true"
-                { set +x; } 2>/dev/null
-                unset SMARTSHEET_DEADLINE
-                SMARTSHEET_DEADLINE=$(( $(date +%s) + ${SMARTSHEET_BUDGET_SECS:-90} ))
-                local _sm_rc=0
-                _smartsheet_update_release_status_impl "$@" || _sm_rc=$?
-                unset SMARTSHEET_DEADLINE
-                if [[ "${_xt}" == "true" ]]; then
-                  set -x
-                fi
-                return "${_sm_rc}"
-              }
-              LIB
-              chmod 644 "${SHARED_DIR}/smartsheet-lib.sh"
-              # shellcheck disable=SC1091
-              source "${SHARED_DIR}/smartsheet-lib.sh"
-              # --- END TRANSITIONAL SMARTSHEET (J8: VMER-53 / VMER-1822) ---
 
               # Validate inputs & environment
               K8S_NS_NAME_RE='^([a-z0-9]([-a-z0-9]*[a-z0-9])?/)?[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
@@ -1051,7 +684,7 @@ spec:
 
               released_status=$(jq -r '(.status.conditions // [])[] | select(.type == "ManagedPipelineProcessed") | .status' <<< "${release_data}" 2>/dev/null | head -n 1 || true)
 
-              # ManagedPipelineProcessed != True -> error-first closure + J8-fenced Smartsheet Failed update
+              # ManagedPipelineProcessed != True -> error-first closure + best-effort metadata
               if [[ "${released_status}" != "True" ]]; then
                 write_result "release-failed" "release-failed"
                 managed_err=$(jq -r '
@@ -1068,56 +701,16 @@ spec:
                 ' <<< "${release_data}" 2>/dev/null || echo "Managed release failed (ManagedPipelineProcessed=${released_status:-missing})")
                 record_error "${managed_err}"
 
-                fbc_loaded="false"
-                fbc_valid_bundle="false"
                 if load_fbc_updated_image "best-effort"; then
-                  fbc_loaded="true"
                   if is_all_dummy_bundle; then
-                    record_warn "Managed release failed on catalog-only dummy rebuild -- skipping Smartsheet update"
+                    record_warn "Managed release failed on catalog-only dummy rebuild"
                   elif [[ "${channel}" =~ ${CHANNEL_RE} && "${hco_bundle_version}" =~ ${BUNDLE_VER_RE} && "${hco_bundle_version}" =~ ^(v[0-9]+\.[0-9]+)\. ]]; then
-                    fbc_valid_bundle="true"
                     write_result "channel" "${channel}"
                     write_result "hco-bundle-version" "${hco_bundle_version}"
                   else
                     record_warn "Invalid channel or hco-bundle-version in updated_image.yaml during managed failure"
                   fi
                 fi
-
-                # --- BEGIN TRANSITIONAL SMARTSHEET (J8: VMER-53 / VMER-1822) ---
-                if [[ "${fbc_loaded}" == "true" ]] && is_all_dummy_bundle; then
-                  SMARTSHEET_STATUS="skipped-dummy"
-                elif [[ "${fbc_valid_bundle}" != "true" ]]; then
-                  SMARTSHEET_STATUS="warn-invalid-input"
-                else
-                  _xt="false"
-                  [[ $- == *x* ]] && _xt="true"
-                  { set +x; } 2>/dev/null
-                  missing_sm="false"
-                  if [[ -z "${SMARTSHEET_TOKEN:+x}" || -z "${SMARTSHEET_TOKEN:-}" || -z "${SHEET_ID:+x}" || -z "${SHEET_ID:-}" ]]; then
-                    missing_sm="true"
-                  fi
-                  if [[ "${_xt}" == "true" ]]; then
-                    set -x
-                  fi
-                  if [[ "${missing_sm}" == "true" ]]; then
-                    record_warn "smartsheets secret not configured -- skipping Failed status update"
-                    SMARTSHEET_STATUS="warn-missing-secret"
-                  else
-                    remaining_step=$(( STEP_DEADLINE - $(date +%s) - 10 ))
-                    if (( remaining_step < 5 )); then
-                      record_warn "Insufficient step budget (${remaining_step}s) for Smartsheet Failed update"
-                      SMARTSHEET_STATUS="warn-timeout-budget"
-                    else
-                      cur_sm_budget="${SMARTSHEET_BUDGET_SECS:-90}"
-                      SMARTSHEET_BUDGET_SECS=$(( remaining_step < cur_sm_budget ? remaining_step : cur_sm_budget ))
-                      SMARTSHEET_STATUS="warn-unexpected"
-                      if ! smartsheet_update_release_status "failed" "${ENVIRONMENT}" "${hco_bundle_version}" "${PIPELINERUN_NAME}" "${channel}" false; then
-                        record_warn "Smartsheet Failed update did not complete (status=${SMARTSHEET_STATUS})"
-                      fi
-                    fi
-                  fi
-                fi
-                # --- END TRANSITIONAL SMARTSHEET (J8: VMER-53 / VMER-1822) ---
                 exit 1
               fi
 
@@ -1137,9 +730,8 @@ spec:
                 echo "║ WARN: Catalog-only rebuild detected"
                 echo "║ All 4 updated_image.yaml fields are 'dummy' -- skipping"
                 echo "╚═════════════════════════════════════════════════════════════"
-                record_warn "Catalog-only rebuild detected (all 4 updated_image.yaml fields are 'dummy') -- skipping payload & Smartsheet"
+                record_warn "Catalog-only rebuild detected (all 4 updated_image.yaml fields are 'dummy') -- skipping payload push"
                 write_result "skip-reason" "dummy-bundle"
-                SMARTSHEET_STATUS="skipped-dummy"
                 FINAL_EXIT_CODE=0
                 exit 0
               fi
@@ -1285,213 +877,6 @@ spec:
 
               FINAL_EXIT_CODE=0
               exit 0
-          - name: update-smartsheet
-            image: quay.io/konflux-ci/release-service-utils@sha256:d9c43a6cae7e5531652feeddf28f88505492a907e2ec1092a622ad99bde5a415
-            timeout: "3m"
-            onError: continue
-            volumeMounts:
-              - name: shared-data
-                mountPath: /var/shared
-            env:
-              - name: ENVIRONMENT
-                value: "$(params.ENVIRONMENT)"
-              - name: DEBUG
-                value: "$(params.DEBUG)"
-              - name: PIPELINERUN_NAME
-                value: "$(context.pipelineRun.name)"
-              - name: SMARTSHEET_TOKEN
-                valueFrom:
-                  secretKeyRef:
-                    name: smartsheets
-                    key: token
-                    optional: true
-              - name: SHEET_ID
-                valueFrom:
-                  secretKeyRef:
-                    name: smartsheets
-                    key: SheetId
-                    optional: true
-            script: |
-              #!/usr/bin/env bash
-
-              # ============================================================
-              # EXECUTION LAYER - Fail-safe Smartsheet updater (J8: VMER-53 / VMER-1822)
-              # ============================================================
-              SCRIPT_START=$(date +%s)
-              STEP_DEADLINE=$(( SCRIPT_START + ${SMARTSHEET_STEP_BUDGET_SECS:-170} ))
-              TEKTON_RESULTS_DIR="${TEKTON_RESULTS_DIR:-/tekton/results}"
-              SHARED_DIR="${SHARED_DIR:-/var/shared}"
-              declare -a ACTION_LOG=()
-              declare -a WARN_LOG=()
-              declare -a ERROR_LOG=()
-              FINAL_EXIT_CODE=0
-              SMARTSHEET_STATUS=""
-
-              write_result() {
-                local name="$1" val="${2:-}"
-                mkdir -p "${TEKTON_RESULTS_DIR}"
-                val=$(printf '%s' "${val}" | tr -d ',\r\n')
-                printf '%s' "${val}" > "${TEKTON_RESULTS_DIR}/${name}"
-              }
-
-              record_warn() {
-                local _xt="false"
-                [[ $- == *x* ]] && _xt="true"
-                { set +x; } 2>/dev/null
-                local msg="$*"
-                if [[ -n "${SMARTSHEET_TOKEN:+x}" && -n "${SMARTSHEET_TOKEN}" ]]; then
-                  msg="${msg//"${SMARTSHEET_TOKEN}"/[REDACTED]}"
-                fi
-                if [[ -n "${SHEET_ID:+x}" && -n "${SHEET_ID}" ]]; then
-                  msg="${msg//"${SHEET_ID}"/[REDACTED]}"
-                fi
-                msg=$(printf '%s' "${msg}" | tr '\r\n' '  ')
-                echo "WARN: ${msg}"
-                WARN_LOG+=("${msg}")
-                if [[ "${_xt}" == "true" ]]; then
-                  set -x
-                fi
-              }
-
-              execution_summary() {
-                local script_exit_code=$?
-                { set +x; } 2>/dev/null
-                local effective_exit="${FINAL_EXIT_CODE:-$script_exit_code}"
-                if [[ -n "${SMARTSHEET_STATUS:-}" ]]; then
-                  write_result "smartsheet-status" "${SMARTSHEET_STATUS}"
-                fi
-
-                local script_end total_duration
-                script_end=$(date +%s)
-                total_duration=$(( script_end - SCRIPT_START ))
-                echo ""
-                echo "╔═════════════════════════════════════════════════════════════"
-                echo "║ EXECUTION SUMMARY - step-update-smartsheet"
-                echo "║ Total Duration: ${total_duration}s"
-                echo "║ Final Exit Code: ${effective_exit}"
-                echo "╠═════════════════════════════════════════════════════════════"
-                local ok_count=0 fail_count=0 timeout_count=0 entry status action details
-                for entry in "${ACTION_LOG[@]}"; do
-                  status=$(printf '%s' "${entry}" | cut -d'|' -f1)
-                  action=$(printf '%s' "${entry}" | cut -d'|' -f2)
-                  details=$(printf '%s' "${entry}" | cut -d'|' -f3-)
-                  case "${status}" in
-                    OK) ok_count=$((ok_count + 1)); echo "║ ✓ ${action} (${details})" ;;
-                    FAILED) fail_count=$((fail_count + 1)); echo "║ ✗ ${action} (${details})" ;;
-                    TIMEOUT) timeout_count=$((timeout_count + 1)); echo "║ ⏱ ${action} (${details})" ;;
-                  esac
-                done
-                echo "╠═════════════════════════════════════════════════════════════"
-                echo "║ OK: ${ok_count} | FAILED: ${fail_count} | TIMEOUT: ${timeout_count}"
-                echo "╚═════════════════════════════════════════════════════════════"
-
-                if [[ "${#WARN_LOG[@]}" -gt 0 ]]; then
-                  local warn_block="=== WARNINGS (count=${#WARN_LOG[@]}) ==="$'\n'
-                  local idx_w=0 total_w="${#WARN_LOG[@]}" san_w line_w
-                  for (( idx_w = 0; idx_w < total_w; idx_w++ )); do
-                    san_w=$(printf '%s' "${WARN_LOG[$idx_w]}" | LC_ALL=C tr -cd '\11\40-\176')
-                    line_w="WARN: ${san_w:0:140}"$'\n'
-                    if (( ${#warn_block} + ${#line_w} + 30 > 580 )); then
-                      warn_block+="... $(( total_w - idx_w )) more warnings"$'\n'
-                      break
-                    fi
-                    warn_block+="${line_w}"
-                  done
-                  printf '%s' "${warn_block}" | LC_ALL=C tr -cd '\11\12\40-\176'
-                fi
-                exit "${effective_exit}"
-              }
-
-              trap execution_summary EXIT
-
-              if [[ "${DEBUG:-false}" == "true" ]]; then
-                set -x
-              fi
-
-              set -eo pipefail
-
-              # Single-writer skip guard (preserves skipped-dummy from step-get-info)
-              SKIP_REASON="none"
-              if [[ -f "${TEKTON_RESULTS_DIR}/skip-reason" ]]; then
-                SKIP_REASON=$(cat "${TEKTON_RESULTS_DIR}/skip-reason")
-              fi
-              if [[ "${SKIP_REASON}" != "none" ]]; then
-                record_warn "Skipping Smartsheet update because skip-reason=${SKIP_REASON}"
-                ACTION_LOG+=("OK|Skip Smartsheet (${SKIP_REASON})|exit=0|0s")
-                exit 0
-              fi
-
-              # Post-guard sentinel against SIGKILL / uncaught abort
-              SMARTSHEET_STATUS="warn-unexpected"
-              printf 'warn-unexpected' > "${TEKTON_RESULTS_DIR}/smartsheet-status"
-
-              if [[ ! -f "${SHARED_DIR}/smartsheet-lib.sh" ]]; then
-                record_warn "Shared library ${SHARED_DIR}/smartsheet-lib.sh not found"
-                ACTION_LOG+=("FAILED|Load smartsheet-lib.sh|exit=1|0s")
-                exit 0
-              fi
-              # shellcheck disable=SC1091
-              source "${SHARED_DIR}/smartsheet-lib.sh"
-
-              CHANNEL=""
-              HCO_BUNDLE_VERSION=""
-              [[ -f "${TEKTON_RESULTS_DIR}/channel" ]] && CHANNEL=$(cat "${TEKTON_RESULTS_DIR}/channel")
-              [[ -f "${TEKTON_RESULTS_DIR}/hco-bundle-version" ]] && HCO_BUNDLE_VERSION=$(cat "${TEKTON_RESULTS_DIR}/hco-bundle-version")
-
-              _xt="false"
-              [[ $- == *x* ]] && _xt="true"
-              { set +x; } 2>/dev/null
-              missing_sm="false"
-              if [[ -z "${SMARTSHEET_TOKEN:+x}" || -z "${SMARTSHEET_TOKEN:-}" || -z "${SHEET_ID:+x}" || -z "${SHEET_ID:-}" ]]; then
-                missing_sm="true"
-              fi
-              if [[ "${_xt}" == "true" ]]; then
-                set -x
-              fi
-              if [[ "${missing_sm}" == "true" ]]; then
-                SMARTSHEET_STATUS="warn-missing-secret"
-                record_warn "smartsheets secret not configured (missing token or SheetId)"
-                ACTION_LOG+=("FAILED|Validate smartsheets secret|exit=1|0s")
-                exit 0
-              fi
-
-              CHANNEL_RE='^(candidate|stable|dev-preview|nightly)$'
-              BUNDLE_VER_RE='^v[0-9]+\.[0-9]+\.[0-9]+(\.rhel[0-9]+-[0-9]+|-rhel[0-9]+\.[0-9]+|-[0-9]+)$'
-              if [[ ( "${ENVIRONMENT:-}" != "stage" && "${ENVIRONMENT:-}" != "production" ) || \
-                    ! "${CHANNEL}" =~ ${CHANNEL_RE} || \
-                    ! "${HCO_BUNDLE_VERSION}" =~ ${BUNDLE_VER_RE} || \
-                    ! "${HCO_BUNDLE_VERSION}" =~ ^(v[0-9]+\.[0-9]+)\. ]]; then
-                SMARTSHEET_STATUS="warn-invalid-input"
-                record_warn "Invalid Smartsheet inputs (env=${ENVIRONMENT:-}, channel=${CHANNEL}, bundle=${HCO_BUNDLE_VERSION})"
-                ACTION_LOG+=("FAILED|Validate Smartsheet inputs|exit=1|0s")
-                exit 0
-              fi
-
-              remaining_step=$(( STEP_DEADLINE - $(date +%s) - 10 ))
-              if (( remaining_step < 5 )); then
-                SMARTSHEET_STATUS="warn-timeout-budget"
-                record_warn "Insufficient step budget (${remaining_step}s) for Smartsheet update"
-                ACTION_LOG+=("TIMEOUT|Check Smartsheet budget|exit=124|0s")
-                exit 0
-              fi
-
-              cur_sm_budget="${SMARTSHEET_BUDGET_SECS:-90}"
-              SMARTSHEET_BUDGET_SECS=$(( remaining_step < cur_sm_budget ? remaining_step : cur_sm_budget ))
-
-              include_prod_cols="false"
-              if [[ "${ENVIRONMENT}" == "production" && ( "${CHANNEL}" == "candidate" || "${CHANNEL}" == "stable" ) ]]; then
-                include_prod_cols="true"
-              fi
-
-              SMARTSHEET_STATUS="warn-unexpected"
-              if ! smartsheet_update_release_status "succeeded" "${ENVIRONMENT}" "${HCO_BUNDLE_VERSION}" "${PIPELINERUN_NAME}" "${CHANNEL}" "${include_prod_cols}"; then
-                record_warn "Smartsheet update failed (status=${SMARTSHEET_STATUS})"
-                ACTION_LOG+=("FAILED|Update Smartsheet (${ENVIRONMENT})|exit=1|0s")
-                exit 0
-              fi
-
-              ACTION_LOG+=("OK|Update Smartsheet (${ENVIRONMENT})|exit=0|0s")
-              exit 0
   finally:
     - name: notify-datadog
       onError: continue
@@ -1506,7 +891,7 @@ spec:
         - name: namespace
           value: $(context.pipelineRun.namespace)
         - name: tags
-          value: "application:$(tasks.get-info.results.application),component:$(tasks.get-info.results.component),hco_bundle_version:$(tasks.get-info.results.hco-bundle-version),cnv_version:$(params.cnv_version),environment:$(params.environment),channel:$(tasks.get-info.results.channel),release_name:$(tasks.get-info.results.release-name),release_failed:$(tasks.get-info.results.release-failed),skip_reason:$(tasks.get-info.results.skip-reason),smartsheet_status:$(tasks.get-info.results.smartsheet-status),snapshot:$(params.snapshot)"
+          value: "application:$(tasks.get-info.results.application),component:$(tasks.get-info.results.component),hco_bundle_version:$(tasks.get-info.results.hco-bundle-version),cnv_version:$(params.cnv_version),environment:$(params.environment),channel:$(tasks.get-info.results.channel),release_name:$(tasks.get-info.results.release-name),release_failed:$(tasks.get-info.results.release-failed),skip_reason:$(tasks.get-info.results.skip-reason),snapshot:$(params.snapshot)"
       taskRef:
         resolver: git
         params:

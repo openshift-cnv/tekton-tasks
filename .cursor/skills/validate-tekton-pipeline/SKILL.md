@@ -89,7 +89,7 @@ Follow server-side schema verification with a safe-to-fail feature-branch canary
 
 For steps using the Resilient Execution Layer (`.cursor/rules/020-execution-layer-reference.mdc`), verify:
 
-1. **Explicit exit mode**: Standard fail-fast steps initialize `FINAL_EXIT_CODE=""` (setting `FINAL_EXIT_CODE=0` only at clean completion); fail-safe `FINAL_EXIT_CODE=0` is used only in the four designated non-fatal reporting steps (`fbc/fbc-post-release.yaml` `update-smartsheet` and `finally.slack-webhook-notification`, `fbc/report-fbc-build-status.yaml`, `datadog/send-datadog-notification.yaml`).
+1. **Explicit exit mode**: Standard fail-fast steps initialize `FINAL_EXIT_CODE=""` (setting `FINAL_EXIT_CODE=0` only at clean completion); fail-safe `FINAL_EXIT_CODE=0` is used only in the two designated non-fatal reporting steps (`fbc/fbc-post-release.yaml` `finally.slack-webhook-notification` and `datadog/send-datadog-notification.yaml`).
 2. **Non-masking `$?` capture**: `execution_summary()` captures `local script_exit_code=$?` (and `on_err()` captures `local rc=$?`) on line 1 **before** `{ set +x; } 2>/dev/null`.
 3. **Environment-bound parameters & secrets**: Bind parameters (`DEBUG`) via container `env:`, place all `optional: true` `secretKeyRef` entries strictly after `value:` entries, and check `if [[ "${DEBUG:-false}" == "true" ]]; then set -x; fi`.
 4. **Credential-free `CMD: $cmd` & quoted redaction**: Pass secrets via exported `GIT_ASKPASS` (`chmod 700`) or environment variables inside single-quoted `$cmd` arguments, guarding secret reads with `_xt` xtrace suppression, `${VAR:+x}`, and quoted `"${tok}"` redaction.

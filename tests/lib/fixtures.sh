@@ -1,18 +1,5 @@
 # tests/lib/fixtures.sh
-# Layer 3 JSON & Git fixtures for Snapshot, Release, Smartsheet, and Tekton TaskRunList.
-
-COL_ID_NAME=1001
-COL_ID_BUNDLEID=1002
-COL_ID_FBC_STAGE=1003
-COL_ID_FBC_STAGE_RUN=1004
-COL_ID_FBC_STAGE_CHANNEL=1005
-COL_ID_FBC_PROD=1006
-COL_ID_FBC_PROD_RUN=1007
-COL_ID_FBC_PROD_CHANNEL=1008
-COL_ID_CANDIDATE_PROD=1009
-COL_ID_CANDIDATE_DATE=1010
-COL_ID_STABLE_PROD=1011
-COL_ID_STABLE_DATE=1012
+# Layer 3 JSON & Git fixtures for Snapshot, Release, and Tekton TaskRunList.
 
 seed_fbc_commit() {
   local cnv_ver="$1" channel="$2" image="$3" bundle_ver="$4" bundle_url="$5" omit_file="${6:-false}"
@@ -216,64 +203,6 @@ unrelated_newer_rel = {
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump({"apiVersion": "appstudio.redhat.com/v1alpha1", "kind": "List", "items": [older_rel, target_rel, unrelated_newer_rel]}, f)
 PYEOF
-}
-
-write_default_smartsheet_fixtures() {
-  cat > "${SANDBOX}/fixture-smartsheet-columns.json" <<'EOF'
-{
-  "data": [
-    {"id": 1001, "title": "Name"},
-    {"id": 9999, "title": "Name"},
-    {"id": 1002, "title": "BundleID"},
-    {"id": 1003, "title": "FBC Stage"},
-    {"id": 1004, "title": "FBC Stage Run"},
-    {"id": 1005, "title": "FBC Stage Channel"},
-    {"id": 1006, "title": "FBC Prod"},
-    {"id": 1007, "title": "FBC Prod Run"},
-    {"id": 1008, "title": "FBC Prod Channel"},
-    {"id": 1009, "title": "Candidate Prod"},
-    {"id": 1010, "title": "Candidate Prod Date"},
-    {"id": 1011, "title": "Stable Prod"},
-    {"id": 1012, "title": "Stable Prod Date"}
-  ]
-}
-EOF
-
-  cat > "${SANDBOX}/fixture-smartsheet-sheet.json" <<'EOF'
-{
-  "id": 777000,
-  "rows": [
-    {"id": 2001, "parentId": null, "cells": [{"columnId": 1001, "value": "v4.21"}]},
-    {"id": 3001, "parentId": 2001, "cells": [{"columnId": 1001, "value": "hco-bundle-registry"}]},
-    {"id": 4001, "parentId": 3001, "cells": [{"columnId": 1002, "value": "v4.21.29.rhel9-9"}, {"columnId": 1003, "value": "Failed"}]},
-    {"id": 4091, "parentId": 3001, "cells": [{"columnId": 1002, "value": "v4.21.30.rhel9-1"}]},
-    {"id": 4092, "parentId": 3001, "cells": [{"columnId": 1002, "value": "v4.21.30.rhel9-1"}]},
-    {"id": 4099, "parentId": 3001, "cells": [{"columnId": 1002, "value": "v4.21.99.rhel9-1"}]},
-
-    {"id": 2002, "parentId": null, "cells": [{"columnId": 1001, "value": "v5.0"}]},
-    {"id": 3002, "parentId": 2002, "cells": [{"columnId": 1001, "value": "hco-bundle-registry"}]},
-    {"id": 4011, "parentId": 3002, "cells": [{"columnId": 1002, "value": "v5.0.0.rhel9-119"}]},
-    {"id": 4012, "parentId": 3002, "cells": [{"columnId": 1002, "value": "v5.0.0-1"}]},
-
-    {"id": 2003, "parentId": null, "cells": [{"columnId": 1001, "value": "v5.99"}]},
-    {"id": 3003, "parentId": 2003, "cells": [{"columnId": 1001, "value": "hco-bundle-registry"}]},
-    {"id": 4021, "parentId": 3003, "cells": [{"columnId": 1002, "value": "v5.99.0.rhel10-3"}]},
-
-    {"id": 2004, "parentId": null, "cells": [{"columnId": 1001, "value": "v4.20"}]},
-    {"id": 3004, "parentId": 2004, "cells": [{"columnId": 1001, "value": "hco-bundle-registry"}]},
-    {"id": 4031, "parentId": 3004, "cells": [{"columnId": 1002, "value": "v4.20.8.rhel9-47"}]},
-
-    {"id": 2005, "parentId": null, "cells": [{"columnId": 1001, "value": "v4.12"}]},
-    {"id": 3005, "parentId": 2005, "cells": [{"columnId": 1001, "value": "hco-bundle-registry"}]},
-    {"id": 4041, "parentId": 3005, "cells": [{"columnId": 1002, "value": "v4.12.39-9"}]},
-
-    {"id": 2006, "parentId": null, "cells": [{"columnId": 1001, "value": "v4.99"}]},
-    {"id": 3006, "parentId": 2006, "cells": [{"columnId": 1001, "value": "hco-bundle-registry"}]},
-    {"id": 4051, "parentId": 3006, "cells": [{"columnId": 1002, "value": "v4.99.0-12"}]},
-    {"id": 4052, "parentId": 3006, "cells": [{"columnId": 1002, "value": "v4.99.0.rhel9-2559"}]}
-  ]
-}
-EOF
 }
 
 synthesize_taskrun_list_from_results() {

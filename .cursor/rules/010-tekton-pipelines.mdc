@@ -17,7 +17,7 @@ Every pipeline step MUST include:
 
 1. **Execution Layer Header** -- Choose the explicit exit mode for the step:
    - **Fail-fast default (`FINAL_EXIT_CODE=""`)** for standard steps so uncaught `set -eo pipefail` failures propagate via `exit "${FINAL_EXIT_CODE:-$script_exit_code}"`, setting `FINAL_EXIT_CODE=0` only at clean completion (`FINAL_EXIT_CODE=1` on handled errors).
-   - **Fail-safe reporting mode (`FINAL_EXIT_CODE=0`)** strictly for the four non-fatal reporting steps (`fbc/fbc-post-release.yaml` `update-smartsheet` and `finally.slack-webhook-notification`, `fbc/report-fbc-build-status.yaml`, and `datadog/send-datadog-notification.yaml`).
+   - **Fail-safe reporting mode (`FINAL_EXIT_CODE=0`)** strictly for the two non-fatal reporting steps (`fbc/fbc-post-release.yaml` `finally.slack-webhook-notification` and `datadog/send-datadog-notification.yaml`).
 
 ```bash
 SCRIPT_START=$(date +%s)
@@ -41,7 +41,6 @@ FINAL_EXIT_CODE=""
 | kubectl/oc API calls | 15s-30s via outer OS `timeout` / `run_capture` (never `--request-timeout` on bare in-cluster `kubectl`) |
 | git clone | 120s |
 | git fetch/push | 45s-60s |
-| Smartsheet API (`SMARTSHEET_DEADLINE`) | 90s shared budget (`--max-time` <=25s) |
 | helm pull/push | 120s |
 | helm lint/package | 30s |
 | Registry login / validation | 30s |
@@ -57,7 +56,6 @@ FINAL_EXIT_CODE=""
 
 - **Tekton Results (`/tekton/results/`) & `4096B` Termination Message**: Initialize all declared results upfront before any error exit; Kubernetes caps each step container's `/dev/termination-log` at `4096` bytes across emitted results (`<200` chars for `error-summary`).
 - **Step Script Packing (`place-scripts` & `MAX_ARG_STRLEN`)**: Tekton's `place-scripts` init container base64-encodes inline `script:` blocks into shell `argv` subject to Linux `MAX_ARG_STRLEN` (`128` KiB / `131072`B); keep combined task raw step scripts `< 65536`B.
-- **Shared Volume (`/var/shared`)**: Use a task-local `shared-data` (`emptyDir: {}`) volume for shared shell libraries (such as transitional `J8`-fenced `/var/shared/smartsheet-lib.sh` written via quoted `cat <<'LIB'`).
 
 ## File Structure
 
@@ -65,7 +63,7 @@ FINAL_EXIT_CODE=""
 tekton-tasks/
 ├── Docs/               # Architecture & pre-refactor inventories
 ├── pipelines/          # Bundle release pipelines (*.yaml)
-├── fbc/                # FBC post-release & build status tasks (*.yaml)
+├── fbc/                # FBC post-release pipeline (*.yaml)
 ├── datadog/            # Shared Datadog notification task (*.yaml)
 ├── tests/              # Offline 4-layer ATDD test suites (*.sh, lib/*)
 ├── AGENTS.md           # Repository architecture & operational runbook

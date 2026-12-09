@@ -53,7 +53,7 @@ source "${LIB_DIR}/scenarios_static_and_fallbacks.sh"
 # Layer 4: Extract live step scripts from fbc/fbc-post-release.yaml
 extract_fbc_pipeline_artifacts "${PIPELINE_FILE}" "${EXTRACTED_DIR}"
 
-# Layer 1: Execute all executable specifications T-1..T-10, T-12..T-14
+# Layer 1: Execute all executable specifications T-1..T-10, T-12..T-14 (T-11 retired with J8 removal)
 scenario_t1_valid_stage_and_allowlist
 scenario_t2_valid_production_channels
 scenario_t3_and_t3b_all_dummy_skip

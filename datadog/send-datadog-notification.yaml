@@ -7,8 +7,8 @@
 #    (roxctl-scan, parse-core-params, collect-status, cnv-fbc, and failure diagnostics).
 # 4. [Constraint]: Non-fatal by design — onError: continue + FINAL_EXIT_CODE=0 on any failure;
 #    datadog-credentials Secret is optional — Task exits 0 if missing.
-# 5. [Gotcha]: Xtrace (set -x when PARAM_DEBUG=true) is suppressed around kctl() SA token reads
-#    and DD_API_KEY / curl calls so debug=true never leaks credentials.
+# 5. [Gotcha]: Xtrace (_xt suppression when PARAM_DEBUG=true) wraps kctl() SA token reads,
+#    fetch_one_log() / failure-log & message handling, sanitize_secrets(), and DD_API_KEY / curl calls.
 # 6. [Gotcha]: <3,900B UTF-8-safe sentinel json:build-status-meta (v1) placed above Run/Failure/Logs;
 #    inner ``` -> ''' and %%% -> % % %; ### Logs / Failure Details omitted cleanly under tight budget.
 # 7. [Pattern]: Resilient Execution Layer (ACTION_LOG, WORK_TMP cleanup trap, execution_summary).
@@ -17,7 +17,7 @@ kind: Task
 metadata:
   name: send-datadog-notification
   labels:
-    app.kubernetes.io/version: "1.1"
+    app.kubernetes.io/version: "1.2"
   annotations:
     tekton.dev/pipelines.minVersion: "0.50.0"
     tekton.dev/displayName: "Send Datadog Notification"
@@ -159,12 +159,12 @@ spec:
           { set +x; } 2>/dev/null
           if [[ ! -f "${_sa_dir}/token" || ! -f "${_sa_dir}/ca.crt" ]]; then
             echo "WARN: Kubernetes SA token/CA missing in ${_sa_dir}" >&2
-            (( _xt )) && set -x; return 1
+            if (( _xt )); then set -x; fi; return 1
           fi
           _tok="$(cat "${_sa_dir}/token" 2>/dev/null || true)"
           kubectl --kubeconfig=/dev/null --server="https://kubernetes.default.svc" \
             --certificate-authority="${_sa_dir}/ca.crt" --token="${_tok}" "$@"
-          _rc=$?; unset _tok; (( _xt )) && set -x; return "${_rc}"
+          _rc=$?; unset _tok; if (( _xt )); then set -x; fi; return "${_rc}"
         }
 
         sanitize_utf8() {
@@ -183,12 +183,38 @@ spec:
 
         sanitize_fences() { sed -e 's/```/'\'''\'''\''/g' -e 's/%%%/% % %/g'; }
 
+        _JQ_BIN=$(type -P jq 2>/dev/null || true)
+        jq() {
+          local _bin="${_JQ_BIN:-$(type -P jq 2>/dev/null || true)}"
+          if [[ -z "${_bin}" ]]; then return 127; fi
+          if command -v timeout >/dev/null 2>&1; then timeout 10 "${_bin}" "$@"; else "${_bin}" "$@"; fi
+        }
+
         sanitize_secrets() {
-          sed -E \
-            -e 's|(https?://)[^/@[:space:]]+:[^/@[:space:]]+@|\1[REDACTED]@|g' \
-            -e 's/(Bearer|Basic)[[:space:]]+[A-Za-z0-9._~+\/=-]+/\1 [REDACTED]/g' \
-            -e 's/((DD-API-KEY|PRIVATE-TOKEN|api[-_]?key|token|password|passwd|secret|authorization)[[:space:]]*[:=][[:space:]]*)[^[:space:]"'\'',;]+/\1[REDACTED]/gI' \
-            -e 's/(gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+|hvs\.[A-Za-z0-9_-]+|AKIA[0-9A-Z]{16})/[REDACTED]/g'
+          local _sxt=0 _rc=0
+          [[ $- == *x* ]] && _sxt=1
+          { set +x; } 2>/dev/null
+          local _s_keys='dd[-_]?api[-_]?key|dd[-_]?application[-_]?key|dd[-_]?app[-_]?key|private[-_]?token|api[-_]?key|app[-_]?key|client[-_]?secret|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|bearer[-_]?token|token|password|passwd|pwd|secret|passphrase|credentials?|authorization|webhook[-_]?url'
+          local _s_key_id="[A-Za-z0-9_.-]*(${_s_keys})[A-Za-z0-9_.-]*"
+          LC_ALL=C sed -E \
+            -e 's/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*-----END [A-Z0-9 ]*PRIVATE KEY-----/[REDACTED PRIVATE KEY]/g' \
+            -e '/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,/-----END [A-Z0-9 ]*PRIVATE KEY-----/c\[REDACTED PRIVATE KEY]' \
+            -e 's/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*/[REDACTED PRIVATE KEY]/g' \
+            -e 's~(https?://)[^/[:space:]"'\''<>()]+@~\1[REDACTED]@~g' \
+            -e 's~(https?://hooks\.slack(-gov)?\.com/(services|workflows)/)[A-Za-z0-9_/-]+~\1[REDACTED]~gI' \
+            -e 's/("('"${_s_key_id}"'|auth)"[[:space:]]*:[[:space:]]*")([^"\\]|\\.)+(")/\1[REDACTED]\5/gI' \
+            -e 's/('\''('"${_s_key_id}"'|auth)'\''[[:space:]]*:[[:space:]]*'\'')([^'\''\\]|\\.)+('\'')/\1[REDACTED]\5/gI' \
+            -e 's/(\\"('"${_s_key_id}"'|auth)\\"[[:space:]]*:[[:space:]]*\\")([^"\\]|\\\\\\"|\\[^"])+(\\")/\1[REDACTED]\5/gI' \
+            -e 's/("('"${_s_key_id}"'|auth)"[[:space:]]*:[[:space:]]*")[^"]+$/\1[REDACTED]/gI' \
+            -e 's/(Bearer|Basic)[[:space:]]+[A-Za-z0-9._~+:\/=-]+/\1 [REDACTED]/gI' \
+            -e 's/('"${_s_key_id}"'[[:space:]]*[:=][[:space:]]*)"([^"\\]|\\.)+"/\1"[REDACTED]"/gI' \
+            -e 's/('"${_s_key_id}"'[[:space:]]*[:=][[:space:]]*)'\''([^'\''\\]|\\.)+'\''/\1'\''[REDACTED]'\''/gI' \
+            -e 's/('"${_s_key_id}"'[[:space:]]*[:=][[:space:]]*)[^][:space:]"'\'',;})]+/\1[REDACTED]/gI' \
+            -e 's/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/[REDACTED]/g' \
+            -e 's/(gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|glpat-[A-Za-z0-9_-]+|hvs\.[A-Za-z0-9_-]+|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16})/[REDACTED]/g'
+          _rc=$?
+          if (( _sxt )); then set -x; fi
+          return "${_rc}"
         }
 
         is_skippable_value() {
@@ -232,43 +258,55 @@ spec:
             echo '{}' > "${WORK_TMP}/pr.json"; return 1
           fi
 
-          local pr_meta
-          pr_meta=$(jq -c '
-            def res($n): (((.status.results // []) + (.status.pipelineResults // []))[]? |
+          local _pxt=0 pr_meta
+          [[ $- == *x* ]] && _pxt=1
+          { set +x; } 2>/dev/null
+          { pr_meta=$(jq -c '
+            def arr: if type == "array" then . else [] end;
+            def obj: if type == "object" then . else {} end;
+            def res($n): (((((.status | obj).results | arr) + ((.status | obj).pipelineResults | arr))[]?) | objects |
               select(.name == $n) | .value | select(type == "string" and length > 0 and (test("^MissingResult"; "i") | not)));
-            def prm($n): (.spec.params[]? | select(.name == $n) | .value | select(type == "string" and length > 0));
+            def prm($n): ((((.spec | obj).params | arr)[]?) | objects | select(.name == $n) | .value | select(type == "string" and length > 0));
+            (.metadata | obj) as $md | ($md.labels | obj) as $lbl | ($md.annotations | obj) as $ann | (.status | obj) as $st |
             {
-              application: (.metadata.labels["appstudio.openshift.io/application"] // "unknown"),
-              component: (.metadata.labels["appstudio.openshift.io/component"] // "unknown"),
-              eventType: (.metadata.labels["pipelinesascode.tekton.dev/event-type"] // "unknown"),
-              prNumber: (.metadata.annotations["build.appstudio.redhat.com/pull_request_number"] // ""),
-              gitUrl: (([prm("git-url"), prm("repo-url")][0] // "") | gsub("(?<s1>https?://)[^/@\\s]+:[^/@\\s]+@"; "\(.s1)")),
-              prMessage: ([.status.conditions[]? | select(.type=="Succeeded") | .message | select(type == "string")][0] // ""),
-              prReason: ([.status.conditions[]? | select(.type=="Succeeded") | .reason | select(type == "string")][0] // ""),
+              application: ([$lbl["appstudio.openshift.io/application"] | select(type == "string" and length > 0)][0] // "unknown"),
+              component: ([$lbl["appstudio.openshift.io/component"] | select(type == "string" and length > 0)][0] // "unknown"),
+              eventType: ([$lbl["pipelinesascode.tekton.dev/event-type"] | select(type == "string" and length > 0)][0] // "unknown"),
+              prNumber: ([$ann["build.appstudio.redhat.com/pull_request_number"] | select(type == "string" or type == "number") | tostring][0] // ""),
+              gitUrl: (([prm("git-url"), prm("repo-url")][0] // "") | gsub("(?<s1>https?://)[^/\\s\"\u0027<>()]+@"; "\(.s1)")),
+              prMessage: ([($st.conditions | arr)[] | objects | select(.type=="Succeeded") | .message | select(type == "string")][0] // ""),
+              prReason: ([($st.conditions | arr)[] | objects | select(.type=="Succeeded") | .reason | select(type == "string")][0] // ""),
               imageUrl: ([res("IMAGE_URL"), prm("output-image")][0] // ""),
               imageDigest: ([res("IMAGE_DIGEST")][0] // ""),
               prCommitSha: ([res("CHAINS-GIT_COMMIT"),
-                (.metadata.annotations["pipelinesascode.tekton.dev/sha"] | select(type == "string" and length > 0)),
-                (.metadata.annotations["build.appstudio.redhat.com/commit_sha"] | select(type == "string" and length > 0))][0] // ""),
+                ($ann["pipelinesascode.tekton.dev/sha"] | select(type == "string" and length > 0)),
+                ($ann["build.appstudio.redhat.com/commit_sha"] | select(type == "string" and length > 0))][0] // ""),
               rawRevision: ([prm("revision")][0] // ""),
-              startTime: (.status.startTime // ""), completionTime: (.status.completionTime // ""),
-              pacTitle: ([(.metadata.annotations["pipelinesascode.tekton.dev/sha-title"] | select(type == "string" and length > 0)),
-                (.metadata.annotations["build.appstudio.redhat.com/commit_message"] | select(type == "string" and length > 0))][0] // ""),
-              paramTags: [.spec.params[]? | select(.value | type == "string" and length > 0) |
-                select(.name | test("secret|token|key|password|passwd|pwd|auth|credential|passphrase|cert|private|pem|bearer|jwt|vault|signing|gpg|ssh|webhook|pat|dockerconfig|dsn"; "i") | not) |
-                (.value | gsub("(?<s1>https?://)[^/@\\s]+:[^/@\\s]+@"; "\(.s1)")) as $v |
-                select($v | test("gh[pousr]_|github_pat_|glpat-|hvs\\.|AKIA[0-9A-Z]{16}|(?i:bearer|basic)\\s+") | not) |
+              startTime: ([$st.startTime | select(type == "string")][0] // ""),
+              completionTime: ([$st.completionTime | select(type == "string")][0] // ""),
+              pacTitle: ([($ann["pipelinesascode.tekton.dev/sha-title"] | select(type == "string" and length > 0)),
+                ($ann["build.appstudio.redhat.com/commit_message"] | select(type == "string" and length > 0))][0] // ""),
+              paramTags: [((.spec | obj).params | arr)[] | objects | select(.value | type == "string" and length > 0) |
+                select(.name | select(type == "string") | test("secret|token|key|password|passwd|pwd|auth|credential|passphrase|cert|private|pem|bearer|jwt|vault|signing|gpg|ssh|webhook|pat|dockerconfig|dsn"; "i") | not) |
+                (.value | gsub("(?<s1>https?://)[^/\\s\"\u0027<>()]+@"; "\(.s1)")) as $v |
+                select(($v[:1024]) | test("gh[pousr]_|github_pat_|glpat-|hvs\\.|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?i:bearer|basic)\\s+|hooks\\.slack(-gov)?\\.com/(services|workflows)/|eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|(?i:(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{0,64}(?:api[_-]?key|app[_-]?key|token|password|passwd|pwd|secret|passphrase|credentials?|webhook[_-]?url)[A-Za-z0-9_.-]{0,64}\\\\?[\"\u0027]?(?<!\\s)\\s*[:=])|(?i:\\\\?[\"\u0027]auth\\\\?[\"\u0027](?<!\\s)\\s*:)") | not) |
                 "param_\(.name):\($v | gsub("[\\n\\r,]"; "_") | if length > 100 then .[:100] + "…" else . end)" |
                 if length > 200 then .[:200] else . end]
-            }' "${WORK_TMP}/pr.json")
+            }' "${WORK_TMP}/pr.json") || pr_meta="{}"; } 2>/dev/null
 
           local -a _pf=()
-          mapfile -d '' -t _pf < <(jq -j '[.application, .component, .eventType, .prNumber, .gitUrl, .prMessage, .prReason, .imageUrl, .imageDigest, .prCommitSha, .rawRevision, .startTime, .completionTime, .pacTitle, (.paramTags | tojson)] | map(tostring | gsub("\u0000"; "")) | join("\u0000") + "\u0000"' <<< "${pr_meta}")
-          APPLICATION="${_pf[0]}"; COMPONENT="${_pf[1]}"; EVENT_TYPE="${_pf[2]}"; PR_NUMBER="${_pf[3]}"
-          GIT_URL="${_pf[4]}"; PR_MESSAGE="${_pf[5]}"; PR_REASON="${_pf[6]}"; IMAGE_URL="${_pf[7]}"
-          IMAGE_DIGEST="${_pf[8]}"; PR_COMMIT_SHA="${_pf[9]}"; RAW_REVISION="${_pf[10]}"
-          START_TIME="${_pf[11]}"; COMPLETION_TIME="${_pf[12]}"; PAC_COMMIT_TITLE="${_pf[13]}"
-          PARAM_TAGS_JSON="${_pf[14]}"; COMMIT_SHA="${PR_COMMIT_SHA}"
+          mapfile -d '' -t _pf < <(jq -j '[.application, .component, .eventType, .prNumber, .gitUrl, .prMessage, .prReason, .imageUrl, .imageDigest, .prCommitSha, .rawRevision, .startTime, .completionTime, .pacTitle, ((.paramTags // []) | tojson)] | map((. // "") | tostring | gsub("\u0000"; "")) | join("\u0000") + "\u0000"' <<< "${pr_meta}" 2>/dev/null) || _pf=()
+          APPLICATION="${_pf[0]:-unknown}"; COMPONENT="${_pf[1]:-unknown}"; EVENT_TYPE="${_pf[2]:-unknown}"
+          [[ -n "${APPLICATION}" ]] || APPLICATION="unknown"
+          [[ -n "${COMPONENT}" ]] || COMPONENT="unknown"
+          [[ -n "${EVENT_TYPE}" ]] || EVENT_TYPE="unknown"
+          PR_NUMBER="${_pf[3]:-}"; GIT_URL="${_pf[4]:-}"; PR_MESSAGE="${_pf[5]:-}"; PR_REASON="${_pf[6]:-}"
+          IMAGE_URL="${_pf[7]:-}"; IMAGE_DIGEST="${_pf[8]:-}"; PR_COMMIT_SHA="${_pf[9]:-}"; RAW_REVISION="${_pf[10]:-}"
+          START_TIME="${_pf[11]:-}"; COMPLETION_TIME="${_pf[12]:-}"; PAC_COMMIT_TITLE="${_pf[13]:-}"
+          PARAM_TAGS_JSON="${_pf[14]:-[]}"; COMMIT_SHA="${PR_COMMIT_SHA}"
+          if [[ -z "${PARAM_TAGS_JSON}" || "${PARAM_TAGS_JSON}" == "null" ]]; then PARAM_TAGS_JSON="[]"; fi
+          unset pr_meta _pf
+          if (( _pxt )); then set -x; fi
 
           echo "APPLICATION     --> ${APPLICATION}"; echo "COMPONENT       --> ${COMPONENT}"
           echo "EVENT_TYPE      --> ${EVENT_TYPE}"; echo "COMMIT_SHA      --> ${COMMIT_SHA}"
@@ -299,29 +337,43 @@ spec:
         fi
 
         # PARSE: Caller tags & early fallbacks
-        RAW_EXTRA_TAGS_JSON="[]"; EXTRA_TAGS_JSON="[]"
-        if [[ -n "${PARAM_TAGS:-}" ]]; then
-          RAW_EXTRA_TAGS_JSON=$(printf '%s' "${PARAM_TAGS}" | jq -Rs 'rtrimstr("\n") | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))' 2>/dev/null) || RAW_EXTRA_TAGS_JSON="[]"
-          EXTRA_TAGS_JSON=$(jq -c 'map(select(test(":(dummy|unknown|n/a|none|null)?$"; "i") | not))' <<< "${RAW_EXTRA_TAGS_JSON}" 2>/dev/null) || EXTRA_TAGS_JSON="[]"
-        fi
-
         tag_value() {
           local key="$1" src="${2:-${EXTRA_TAGS_JSON}}"
           jq -r --arg k "${key}" 'map(select(startswith($k + ":"))) | first // "" | sub("^[^:]+:"; "")' <<< "${src}" 2>/dev/null
         }
 
-        TAG_DUMMY_SKIP=""
-        RAW_TAG_BUNDLE_ID=$(tag_value "bundle_id" "${RAW_EXTRA_TAGS_JSON}")
-        if [[ -z "${RAW_TAG_BUNDLE_ID}" ]]; then RAW_TAG_BUNDLE_ID=$(tag_value "hco_bundle_version" "${RAW_EXTRA_TAGS_JSON}"); fi
-        RAW_TAG_CHANNEL=$(tag_value "channel" "${RAW_EXTRA_TAGS_JSON}")
-        if [[ "${RAW_TAG_BUNDLE_ID,,}" == "dummy" || "${RAW_TAG_CHANNEL,,}" == "dummy" ]]; then TAG_DUMMY_SKIP="dummy-bundle"; fi
-
-        TAG_APP=$(tag_value "application"); TAG_COMPONENT=$(tag_value "component")
-        TAG_VERSION=$(tag_value "cnv_version")
-        if [[ -z "${TAG_VERSION}" ]]; then TAG_VERSION=$(tag_value "version"); fi
-        TAG_RELEASE_NAME=$(tag_value "release_name"); TAG_BUNDLE_ID=$(tag_value "bundle_id")
-        if [[ -z "${TAG_BUNDLE_ID}" ]]; then TAG_BUNDLE_ID=$(tag_value "hco_bundle_version"); fi
-        TAG_CHANNEL=$(tag_value "channel"); TAG_SKIP_REASON=$(tag_value "skip_reason")
+        parse_caller_tags() {
+          local _txt_tags=0
+          [[ $- == *x* ]] && _txt_tags=1
+          { set +x; } 2>/dev/null
+          RAW_EXTRA_TAGS_JSON="[]"; EXTRA_TAGS_JSON="[]"
+          if [[ -n "${PARAM_TAGS:-}" ]]; then
+            RAW_EXTRA_TAGS_JSON=$(printf '%s' "${PARAM_TAGS}" | jq -Rs 'rtrimstr("\n") | split(",") | map(gsub("^\\s+|(?<!\\s)\\s+$"; "")) | map(select(length > 0))' 2>/dev/null) || RAW_EXTRA_TAGS_JSON="[]"
+            EXTRA_TAGS_JSON=$(jq -c '
+              map(select(test(":(dummy|unknown|n/a|none|null)?$"; "i") | not)) |
+              map(
+                gsub("(?<s1>https?://)[^/\\s\"\u0027<>()]+@"; "\(.s1)") |
+                (split(":")[0]) as $tk |
+                (if contains(":") then sub("^[^:]+:"; "") else . end) as $tv |
+                select($tk | test("(^|[-_])(secret|token|key|password|passwd|pwd|auth|credential|passphrase|cert|private|pem|bearer|jwt|vault|signing|gpg|ssh|webhook|pat|dockerconfig|dsn)([-_]|$)"; "i") | not) |
+                select(($tv[:1024]) | test("gh[pousr]_|github_pat_|glpat-|hvs\\.|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?i:bearer|basic)\\s+|hooks\\.slack(-gov)?\\.com/(services|workflows)/|eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|(?i:(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{0,64}(?:api[_-]?key|app[_-]?key|token|password|passwd|pwd|secret|passphrase|credentials?|webhook[_-]?url)[A-Za-z0-9_.-]{0,64}\\\\?[\"\u0027]?(?<!\\s)\\s*[:=])|(?i:\\\\?[\"\u0027]auth\\\\?[\"\u0027](?<!\\s)\\s*:)") | not)
+              )' <<< "${RAW_EXTRA_TAGS_JSON}" 2>/dev/null) || EXTRA_TAGS_JSON="[]"
+          fi
+          TAG_DUMMY_SKIP=""
+          RAW_TAG_BUNDLE_ID=$(tag_value "bundle_id" "${RAW_EXTRA_TAGS_JSON}")
+          if [[ -z "${RAW_TAG_BUNDLE_ID}" ]]; then RAW_TAG_BUNDLE_ID=$(tag_value "hco_bundle_version" "${RAW_EXTRA_TAGS_JSON}"); fi
+          RAW_TAG_CHANNEL=$(tag_value "channel" "${RAW_EXTRA_TAGS_JSON}")
+          if [[ "${RAW_TAG_BUNDLE_ID,,}" == "dummy" || "${RAW_TAG_CHANNEL,,}" == "dummy" ]]; then TAG_DUMMY_SKIP="dummy-bundle"; fi
+          TAG_APP=$(tag_value "application"); TAG_COMPONENT=$(tag_value "component")
+          TAG_VERSION=$(tag_value "cnv_version")
+          if [[ -z "${TAG_VERSION}" ]]; then TAG_VERSION=$(tag_value "version"); fi
+          TAG_RELEASE_NAME=$(tag_value "release_name"); TAG_BUNDLE_ID=$(tag_value "bundle_id")
+          if [[ -z "${TAG_BUNDLE_ID}" ]]; then TAG_BUNDLE_ID=$(tag_value "hco_bundle_version"); fi
+          TAG_CHANNEL=$(tag_value "channel"); TAG_SKIP_REASON=$(tag_value "skip_reason")
+          unset RAW_EXTRA_TAGS_JSON RAW_TAG_BUNDLE_ID RAW_TAG_CHANNEL
+          if (( _txt_tags )); then set -x; fi
+        }
+        parse_caller_tags
 
         if [[ "${APPLICATION}" == "unknown" && -n "${TAG_APP}" ]]; then APPLICATION="${TAG_APP}"; fi
         if [[ "${COMPONENT}" == "unknown" && -n "${TAG_COMPONENT}" ]]; then COMPONENT="${TAG_COMPONENT}"; fi
@@ -334,29 +386,35 @@ spec:
 
         # AUTO-DISCOVER: Enrichment from cached TaskRuns
         CVE_SUMMARY=""; UNPATCHED_CVE_SUMMARY=""; RAW_BUNDLE_ID=""; NORM_BUNDLE_ID=""
-        RELEASED_BOOL=""; RELEASE_DATE=""; RETRIES_USED=""; SKIP_REASON=""; FBC_ENV=""; CHANNEL=""
+        RELEASED_BOOL=""; RELEASE_DATE=""; RETRIES_USED=""; SKIP_REASON=""; FBC_ENV=""; CHANNEL=""; TASKRUN_ERROR_SUMMARY=""
         if ! is_skippable_value "${TAG_BUNDLE_ID}"; then RAW_BUNDLE_ID="${TAG_BUNDLE_ID}"; fi
         if ! is_skippable_value "${TAG_CHANNEL}"; then CHANNEL="${TAG_CHANNEL}"; fi
 
         discover_enrichment_taskruns() {
-          local tr_meta
+          local _xt=0 tr_meta
+          [[ $- == *x* ]] && _xt=1
+          { set +x; } 2>/dev/null
           tr_meta=$(jq -c '
-            def res($n): ((.status.results // .status.taskResults // [])[]? | select(.name == $n) | .value);
+            def arr: if type == "array" then . else [] end;
+            def obj: if type == "object" then . else {} end;
+            def res($n): (((((.status | obj).results | arr) + ((.status | obj).taskResults | arr))[]?) | objects | select(.name == $n) | .value);
             def valid_str: select(type == "string" and length > 0 and (test("^MissingResult|^(dummy|unknown|n/a|none|null)$"; "i") | not));
             def fmt_cve($k):
               ([.[][$k] | select(type == "object")] | if length == 0 then "" else
                 "\(([.[].critical // 0 | tonumber? // 0] | max))C / \(([.[].high // 0 | tonumber? // 0] | max))H / \(([.[].medium // 0 | tonumber? // 0] | max))M / \(([.[].low // 0 | tonumber? // 0] | max))L"
               end);
-            ([.items[]? | select((.metadata.labels["tekton.dev/pipelineTask"] // "") | test("^roxctl-scan")) |
+            ([(.items | arr)[] | objects] |
+              sort_by(((.status | obj).completionTime // ""), ((((.metadata | obj).labels | obj)["tekton.dev/pipelineTask"] // (.metadata | obj).name) // ""))) as $items |
+            ([$items[] | select((((.metadata | obj).labels | obj)["tekton.dev/pipelineTask"] // "") | test("^roxctl-scan")) |
               res("SCAN_OUTPUT") | (if type == "string" then (try fromjson catch null) else . end) | select(type == "object")]) as $scans |
-            ([.items[]? | select((.metadata.labels["tekton.dev/pipelineTask"] // "") == "collect-status")][0] // null) as $cs |
+            ([$items[] | select((((.metadata | obj).labels | obj)["tekton.dev/pipelineTask"] // "") == "collect-status")][0] // null) as $cs |
             {
-              imageUrl: ([.items[]? | select((.metadata.labels["tekton.dev/pipelineTask"] // "") | test("^build-image-index")) | res("IMAGE_URL") | valid_str][0] // ""),
-              imageDigest: ([.items[]? | select((.metadata.labels["tekton.dev/pipelineTask"] // "") | test("^build-image-index")) | res("IMAGE_DIGEST") | valid_str][0] // ""),
-              cloneCommit: ([.items[]? | select((.metadata.labels["tekton.dev/pipelineTask"] // "") | test("^clone-repository")) | (res("CHAINS-GIT_COMMIT"), res("commit")) | valid_str][0] // ""),
+              imageUrl: ([$items[] | select((((.metadata | obj).labels | obj)["tekton.dev/pipelineTask"] // "") | test("^build-image-index")) | res("IMAGE_URL") | valid_str][0] // ""),
+              imageDigest: ([$items[] | select((((.metadata | obj).labels | obj)["tekton.dev/pipelineTask"] // "") | test("^build-image-index")) | res("IMAGE_DIGEST") | valid_str][0] // ""),
+              cloneCommit: ([$items[] | select((((.metadata | obj).labels | obj)["tekton.dev/pipelineTask"] // "") | test("^clone-repository")) | (res("CHAINS-GIT_COMMIT"), res("commit")) | valid_str][0] // ""),
               cves: (if ($scans | length) == 0 then "" else ($scans | fmt_cve("vulnerabilities")) end),
               unpatchedCves: (if ($scans | length) == 0 then "" else ($scans | fmt_cve("unpatched_vulnerabilities")) end),
-              pcpBundle: ([.items[]? | select((.metadata.labels["tekton.dev/pipelineTask"] // "") == "parse-core-params") | res("SCRIPT_OUTPUT") | select(type == "string") | gsub("^\\s+|\\s+$"; "") | select(length > 0)][0] // ""),
+              pcpBundle: ([$items[] | select((((.metadata | obj).labels | obj)["tekton.dev/pipelineTask"] // "") == "parse-core-params") | res("SCRIPT_OUTPUT") | select(type == "string") | gsub("^\\s+|(?<!\\s)\\s+$"; "") | select(length > 0)][0] // ""),
               collectStatus: {
                 present: ($cs != null),
                 bundle: (if $cs != null then ($cs | [res("bundle-version") | select(type == "string")][0] // "") else "" end),
@@ -367,15 +425,19 @@ spec:
                 skipReason: (if $cs != null then ($cs | [res("skip-reason") | select(type == "string")][0] // "") else "" end)
               },
               fbc: {
-                bundle: ([.items[]? | (res("bundle-version"), res("bundle_id")) | select(type == "string" and length > 0)][0] // ""),
-                channel: ([.items[]? | res("channel") | select(type == "string" and length > 0)][0] // "")
-              }
+                bundle: ([$items[] | (res("bundle-version"), res("bundle_id")) | select(type == "string" and length > 0)][0] // ""),
+                channel: ([$items[] | res("channel") | select(type == "string" and length > 0)][0] // "")
+              },
+              errorSummary: ((
+                [$items[] | select(any(((.status | obj).conditions | arr)[]?; objects | .type=="Succeeded" and .status=="False")) | res("error-summary") | select(type == "string") | gsub("^\\s+|(?<!\\s)\\s+$"; "") | valid_str] +
+                [$items[] | select(any(((.status | obj).conditions | arr)[]?; objects | .type=="Succeeded" and .status=="False") | not) | res("error-summary") | select(type == "string") | gsub("^\\s+|(?<!\\s)\\s+$"; "") | valid_str]
+              )[0] // "")
             }' "${WORK_TMP}/taskruns.json" 2>/dev/null) || tr_meta="{}"
 
           local -a _tf=()
-          mapfile -d '' -t _tf < <(jq -j '[.imageUrl, .imageDigest, .cloneCommit, .cves, .unpatchedCves, .pcpBundle, .collectStatus.present, .collectStatus.bundle, .collectStatus.released, .collectStatus.succeeded, .collectStatus.releaseDate, .collectStatus.retriesUsed, .collectStatus.skipReason, .fbc.bundle, .fbc.channel] | map((. // "") | tostring | gsub("\u0000"; "")) | join("\u0000") + "\u0000"' <<< "${tr_meta}")
-          local tr_img="${_tf[0]}" tr_dig="${_tf[1]}" tr_clone="${_tf[2]}" tr_pcp="${_tf[5]}" cs_present="${_tf[6]}" cs_bundle="${_tf[7]}" cs_released="${_tf[8]}" cs_succeeded="${_tf[9]}" cs_date="${_tf[10]}" cs_retries="${_tf[11]}" cs_skip="${_tf[12]}" fbc_bundle="${_tf[13]}" fbc_channel="${_tf[14]}"
-          CVE_SUMMARY="${_tf[3]}"; UNPATCHED_CVE_SUMMARY="${_tf[4]}"
+          mapfile -d '' -t _tf < <(jq -j '[.imageUrl, .imageDigest, .cloneCommit, .cves, .unpatchedCves, .pcpBundle, .collectStatus.present, .collectStatus.bundle, .collectStatus.released, .collectStatus.succeeded, .collectStatus.releaseDate, .collectStatus.retriesUsed, .collectStatus.skipReason, .fbc.bundle, .fbc.channel, .errorSummary] | map((. // "") | tostring | gsub("\u0000"; "")) | join("\u0000") + "\u0000"' <<< "${tr_meta}" 2>/dev/null) || _tf=()
+          local tr_img="${_tf[0]:-}" tr_dig="${_tf[1]:-}" tr_clone="${_tf[2]:-}" tr_pcp="${_tf[5]:-}" cs_present="${_tf[6]:-}" cs_bundle="${_tf[7]:-}" cs_released="${_tf[8]:-}" cs_succeeded="${_tf[9]:-}" cs_date="${_tf[10]:-}" cs_retries="${_tf[11]:-}" cs_skip="${_tf[12]:-}" fbc_bundle="${_tf[13]:-}" fbc_channel="${_tf[14]:-}"
+          CVE_SUMMARY="${_tf[3]:-}"; UNPATCHED_CVE_SUMMARY="${_tf[4]:-}"; TASKRUN_ERROR_SUMMARY="${_tf[15]:-}"
 
           if [[ -z "${IMAGE_URL}" && -n "${tr_img}" ]]; then IMAGE_URL="${tr_img}"; fi
           if [[ -z "${IMAGE_DIGEST}" && -n "${tr_dig}" ]]; then IMAGE_DIGEST="${tr_dig}"; fi
@@ -396,14 +458,19 @@ spec:
 
           if [[ "${PIPELINE_NAME}" == "fbc-pipeline" && "${APPLICATION}" == cnv-fbc-* ]]; then
             if [[ "${APPLICATION}" == *-prod ]]; then FBC_ENV="prod"; else FBC_ENV="stage"; fi
-            if [[ -z "${fbc_bundle}" && "${PAC_COMMIT_TITLE}" =~ hco-bundle-registry:([^[:space:]]+) ]]; then fbc_bundle="${BASH_REMATCH[1]}"; fi
-            if [[ -z "${fbc_channel}" && "${PAC_COMMIT_TITLE}" =~ [[:space:]]on[[:space:]]+([^[:space:]]+)[[:space:]]+channel ]]; then fbc_channel="${BASH_REMATCH[1]}"; fi
+            if [[ "${EVENT_TYPE,,}" == "push" ]]; then
+              if [[ -z "${fbc_bundle}" && "${PAC_COMMIT_TITLE}" =~ hco-bundle-registry:([^[:space:]]+) ]]; then fbc_bundle="${BASH_REMATCH[1]}"; fi
+              if [[ -z "${fbc_channel}" && "${PAC_COMMIT_TITLE}" =~ [[:space:]]on[[:space:]]+([^[:space:]]+)[[:space:]]+channel ]]; then fbc_channel="${BASH_REMATCH[1]}"; fi
+            fi
             if [[ "${fbc_bundle,,}" == "dummy" || "${fbc_channel,,}" == "dummy" ]]; then
               if [[ -z "${SKIP_REASON}" ]]; then SKIP_REASON="dummy-bundle"; fi
             fi
             if [[ -z "${RAW_BUNDLE_ID}" ]] && ! is_skippable_value "${fbc_bundle}"; then RAW_BUNDLE_ID="${fbc_bundle}"; fi
             if [[ -z "${CHANNEL}" ]] && ! is_skippable_value "${fbc_channel}"; then CHANNEL="${fbc_channel}"; fi
           fi
+          unset tr_meta _tf
+          if (( _xt )); then set -x; fi
+          return 0
         }
 
         exec_action "Enrich from TaskRuns" discover_enrichment_taskruns || true
@@ -424,52 +491,77 @@ spec:
 
         discover_failure_details() {
           if jq '
-            [.items[]? | select(.status.conditions[]? | select(.type=="Succeeded" and .status=="False"))] |
-            sort_by((.status.completionTime // ""), (.metadata.labels["tekton.dev/pipelineTask"] // .metadata.name // "")) |
+            def arr: if type == "array" then . else [] end;
+            def obj: if type == "object" then . else {} end;
+            def valid_str: select(type == "string" and length > 0 and (test("^MissingResult|^(dummy|unknown|n/a|none|null)$"; "i") | not));
+            [(.items | arr)[] | objects | select(any(((.status | obj).conditions | arr)[]?; objects | .type=="Succeeded" and .status=="False"))] |
+            sort_by(((.status | obj).completionTime // ""), ((((.metadata | obj).labels | obj)["tekton.dev/pipelineTask"] // (.metadata | obj).name) // "")) |
             map(
-              (([.status.conditions[]? | select(.type=="Succeeded") | .message][0] // "") | gsub("\\\\\""; "\"")) as $clean_msg |
-              (([.status.steps[]? | select(.terminated.exitCode != null and .terminated.exitCode != 0)] +
-                [.status.initContainers[]? | select(.terminated.exitCode != null and .terminated.exitCode != 0)])[0] // null) as $fc |
-              (([.spec.params[]? | select(.name=="PLATFORM" or .name=="image-platform" or .name=="image-arch" or .name=="platform") | .value | select(type == "string" and length > 0)][0]) //
-               (.metadata.labels["PLATFORM"] // .metadata.labels["image-platform"] // .metadata.labels["image-arch"] // .metadata.labels["build.appstudio.redhat.com/platform"] // "")) as $plat |
-              {
-                task: (.metadata.labels["tekton.dev/pipelineTask"] // "unknown"), platform: $plat, message: $clean_msg,
-                step: ($fc.name // (try ($clean_msg | capture("\"(?<c>step-[^\"]+|prepare|place-scripts)\"").c) catch null) // "unknown"),
-                exit_code: ($fc.terminated.exitCode // null),
-                reason: ($fc.terminated.reason // ([.status.conditions[]? | select(.type=="Succeeded") | .reason][0] // "unknown")),
-                pod: (.status.podName // "")
-              }
-            )' "${WORK_TMP}/taskruns.json" > "${FAILED_DATA_FILE}.tmp"; then
+              ((.status | obj) as $st | (.metadata | obj) as $md | (.spec | obj) as $sp |
+               (([($st.conditions | arr)[] | objects | select(.type=="Succeeded") | .message | select(type == "string")][0] // "") | gsub("\\\\\""; "\"")) as $clean_msg |
+               ([($st.steps | arr)[] | objects | select((.terminated | obj).exitCode != null and (.terminated | obj).exitCode != 0)] +
+                [($st.initContainers | arr)[] | objects | select((.terminated | obj).exitCode != null and (.terminated | obj).exitCode != 0)])[0] as $fc |
+               (([($sp.params | arr)[] | objects | select(.name=="PLATFORM" or .name=="image-platform" or .name=="image-arch" or .name=="platform") | .value | select(type == "string" and length > 0)][0]) //
+                ([($md.labels | obj)["PLATFORM"], ($md.labels | obj)["image-platform"], ($md.labels | obj)["image-arch"], ($md.labels | obj)["build.appstudio.redhat.com/platform"]] | map(select(type == "string" and length > 0))[0]) // "") as $plat |
+               ([((($st.results | arr) + ($st.taskResults | arr))[] | objects | select(.name=="error-summary") | .value | select(type == "string") | gsub("^\\s+|(?<!\\s)\\s+$"; "") | valid_str)][0] // "") as $err_sum |
+               {
+                 task: ([($md.labels | obj)["tekton.dev/pipelineTask"] | select(type == "string" and length > 0)][0] // "unknown"),
+                 platform: $plat, message: $clean_msg,
+                 error_summary: $err_sum,
+                 step: (($fc | obj).name // (try ($clean_msg | capture("\"(?<c>step-[^\"]+|prepare|place-scripts)\"").c) catch null) // "unknown"),
+                 exit_code: (($fc | obj).terminated | obj).exitCode,
+                 reason: ((($fc | obj).terminated | obj).reason // ([($st.conditions | arr)[] | objects | select(.type=="Succeeded") | .reason | select(type == "string")][0] // "unknown")),
+                 pod: ([$st.podName | select(type == "string")][0] // "")
+               }
+              )
+            )' "${WORK_TMP}/taskruns.json" > "${FAILED_DATA_FILE}.tmp" 2>/dev/null; then
             mv "${FAILED_DATA_FILE}.tmp" "${FAILED_DATA_FILE}"
           else
             rm -f "${FAILED_DATA_FILE}.tmp"; echo '[]' > "${FAILED_DATA_FILE}"
           fi
 
+          local _dxt=0
+          [[ $- == *x* ]] && _dxt=1
+          { set +x; } 2>/dev/null
           local -a _ff=()
           mapfile -d '' -t _ff < <(jq -j '[
             (length | tostring),
             ([.[].task] | map(select(. != null and . != "")) | unique | join(",") | if length == 0 then "unknown" elif length > 120 then .[:117] + "..." else . end),
             (.[0].step // "unknown"), ((.[0].exit_code // "?") | tostring), (.[0].reason // "unknown"),
-            (.[0].message // ""), (.[0].task // "")
-          ] | map(tostring | gsub("\u0000"; "")) | join("\u0000") + "\u0000"' "${FAILED_DATA_FILE}")
-          FAILED_COUNT="${_ff[0]}"; FAILED_TASK="${_ff[1]}"; FAILED_STEP="${_ff[2]}"
-          FAILED_EXIT_CODE="${_ff[3]}"; FAILED_REASON="${_ff[4]}"
-          local first_tr_msg="${_ff[5]}" first_tr_task="${_ff[6]}"
+            (.[0].message // ""), (.[0].task // ""),
+            ((.[0].error_summary // "") as $e0 | if $e0 != "" then $e0 else ([.[] | select((.error_summary // "") != "") | .error_summary][0] // "") end)
+          ] | map(tostring | gsub("\u0000"; "")) | join("\u0000") + "\u0000"' "${FAILED_DATA_FILE}" 2>/dev/null) || _ff=()
+          FAILED_COUNT="${_ff[0]:-0}"; FAILED_TASK="${_ff[1]:-unknown}"; FAILED_STEP="${_ff[2]:-unknown}"
+          FAILED_EXIT_CODE="${_ff[3]:-?}"; FAILED_REASON="${_ff[4]:-unknown}"
+          local first_tr_msg="${_ff[5]:-}" first_tr_task="${_ff[6]:-}" first_err_summary="${_ff[7]:-}"
           [[ "${FAILED_COUNT}" =~ ^[0-9]+$ ]] || FAILED_COUNT=0
           [[ -n "${FAILED_TASK}" ]] || FAILED_TASK="unknown"
 
-          LOG_SNIPPET=$(printf '%s' "${first_tr_msg}" | head -c 300 | sanitize_utf8 | sanitize_fences | sanitize_secrets | tr '\r\n|' '   ')
+          local eff_err_summary="${first_err_summary}"
+          if [[ -z "${eff_err_summary}" && -n "${TASKRUN_ERROR_SUMMARY}" ]]; then
+            if [[ -z "${first_tr_msg}" || "${first_tr_msg}" =~ ^(\"?step-[^\"]+\"?[[:space:]]+exited[[:space:]]+with[[:space:]]+code[[:space:]]+[0-9]+|Task[[:space:]]+[^[:space:]:]+[[:space:]]+failed|containers[[:space:]]+with[[:space:]]+unready|termination[[:space:]]+reason) ]]; then
+              eff_err_summary="${TASKRUN_ERROR_SUMMARY}"
+            fi
+          fi
+
+          local snippet_src="${first_tr_msg}"
+          if [[ -n "${eff_err_summary}" ]]; then snippet_src="${eff_err_summary}"; fi
+          LOG_SNIPPET=$(printf '%s' "${snippet_src}" | sanitize_utf8 | sanitize_secrets | sanitize_fences | head -c 300 | sanitize_utf8 | tr '\r\n|' '   ')
 
           local raw_meta_reason=""
-          if [[ -n "${first_tr_msg}" ]]; then
+          if [[ -n "${eff_err_summary}" ]]; then
+            raw_meta_reason="${eff_err_summary}"
+          elif [[ -n "${first_tr_msg}" ]]; then
             if [[ -n "${first_tr_task}" && "${first_tr_task}" != "unknown" ]]; then raw_meta_reason="${first_tr_task}: ${first_tr_msg}"
             else raw_meta_reason="${first_tr_msg}"; fi
           elif [[ -n "${PR_MESSAGE}" && ! "${PR_MESSAGE}" =~ ^Tasks[[:space:]]+Completed: ]]; then
             raw_meta_reason="${PR_MESSAGE}"
           fi
           if [[ -z "${raw_meta_reason}" ]]; then raw_meta_reason="Task ${FAILED_TASK} failed (${FAILED_REASON}, exit ${FAILED_EXIT_CODE})"; fi
-          FAILURE_REASON_META=$(printf '%s' "${raw_meta_reason}" | sanitize_utf8 | sanitize_fences | sanitize_secrets | jq -Rs '
-            gsub("[\\r\\n\\t]+"; " ") | gsub("^\\s+|\\s+$"; "") | if length > 300 then .[:297] + "..." else . end' -r)
+          FAILURE_REASON_META=$(printf '%s' "${raw_meta_reason}" | sanitize_utf8 | sanitize_secrets | sanitize_fences | jq -Rs '
+            gsub("[\\r\\n\\t]+"; " ") | gsub("^\\s+|(?<!\\s)\\s+$"; "") | if length > 300 then .[:297] + "..." else . end' -r)
+          unset first_tr_msg first_tr_task first_err_summary eff_err_summary snippet_src raw_meta_reason _ff
+          if (( _dxt )); then set -x; fi
 
           echo "FAILED_COUNT    --> ${FAILED_COUNT}"; echo "FAILED_TASK     --> ${FAILED_TASK}"
           echo "FAILED_STEP     --> ${FAILED_STEP}"; echo "FAILED_EXIT     --> ${FAILED_EXIT_CODE} (${FAILED_REASON})"
@@ -477,6 +569,9 @@ spec:
         }
 
         fetch_one_log() {
+          local _xt=0
+          [[ $- == *x* ]] && _xt=1
+          { set +x; } 2>/dev/null
           local pod="$1" step="$2" tail_n="$3" max_bytes="$4"
           local first_c second_c="${step}" log_out=""
           first_c=$(resolve_container_name "${step}")
@@ -501,6 +596,9 @@ spec:
               printf '%s' "${log_out}" | tail -c "${max_bytes}" | sanitize_utf8 | sanitize_fences
             fi
           fi
+          unset log_out
+          if (( _xt )); then set -x; fi
+          return 0
         }
 
         fetch_all_failure_logs() {
@@ -533,13 +631,20 @@ spec:
             local max_bytes="${per_task_cap}"
             if [[ "${avail}" -lt "${max_bytes}" ]]; then max_bytes="${avail}"; fi
             echo "LOG_FETCH[${i}]  --> ${t_task}: pod=${t_pod} step=${t_step} max=${max_bytes}B"
-            local logs=$(fetch_one_log "${t_pod}" "${t_step}" "${tail_n}" "${max_bytes}")
+            local _lxt=0 logs=""
+            [[ $- == *x* ]] && _lxt=1
+            { set +x; } 2>/dev/null
+            logs=$(fetch_one_log "${t_pod}" "${t_step}" "${tail_n}" "${max_bytes}")
             if [[ -n "${logs}" ]]; then
               printf '%s\n```\n%s\n```\n\n' "${hdr}" "${logs}" >> "${FAILURE_LOGS_FILE}"
               local new_used=$(wc -c < "${FAILURE_LOGS_FILE}")
+              unset logs
+              if (( _lxt )); then set -x; fi
               echo "LOG_FETCH[${i}]  --> fetched $(( new_used - used_bytes ))B (used=${new_used}/${budget_bytes})"
               used_bytes="${new_used}"; fetched=$((fetched+1))
             else
+              unset logs
+              if (( _lxt )); then set -x; fi
               echo "LOG_FETCH[${i}]  --> unavailable"
             fi
             i=$((i+1))
@@ -657,6 +762,9 @@ spec:
         if [[ "${COMPONENT}" != "unknown" && "${COMPONENT}" != "${APPLICATION}" ]]; then COMP_LABEL=" (component: **${COMPONENT}**)"; fi
 
         build_message() {
+          local _bxt=0
+          [[ $- == *x* ]] && _bxt=1
+          { set +x; } 2>/dev/null
           local include_logs="${1:-no}" include_run_details="${2:-yes}"
           local include_pr_summary="${3:-yes}" include_failure_rows="${4:-yes}" include_links="${5:-yes}"
           local -a lines=()
@@ -705,7 +813,7 @@ spec:
                 if [[ "${FAILED_COUNT}" -gt 5 ]]; then lines+=("" "*+$((FAILED_COUNT - 5)) more*"); fi
               fi
               if [[ "${include_pr_summary}" == "yes" && -n "${PR_MESSAGE}" ]]; then
-                local clean_pr_msg=$(printf '%s' "${PR_MESSAGE}" | head -c 300 | sanitize_utf8 | sanitize_fences | sanitize_secrets | tr '\r\n|' '   ')
+                local clean_pr_msg=$(printf '%s' "${PR_MESSAGE}" | sanitize_utf8 | sanitize_secrets | sanitize_fences | head -c 300 | sanitize_utf8 | tr '\r\n|' '   ')
                 if [[ "${FAILED_COUNT}" -le 1 ]]; then lines+=("| **Summary** | ${clean_pr_msg} |")
                 else lines+=("" "**Summary:** ${clean_pr_msg}"); fi
               fi
@@ -735,8 +843,13 @@ spec:
             fi
           fi
           lines+=("%%%"); printf '%s\n' "${lines[@]}"
+          if (( _bxt )); then set -x; fi
+          return 0
         }
 
+        _mxt=0
+        [[ $- == *x* ]] && _mxt=1
+        { set +x; } 2>/dev/null
         BASE_MESSAGE=$(build_message "no" "yes" "yes" "yes" "yes")
         BASE_MESSAGE="${BASE_MESSAGE%$'\n'}"
         FIXED_BYTES=$(printf '%s' "${BASE_MESSAGE}" | wc -c)
@@ -744,6 +857,7 @@ spec:
         LOGS_SHELL_OVERHEAD=80
         if [[ -n "${PIPELINE_URL}" ]]; then LOGS_SHELL_OVERHEAD=$(( LOGS_SHELL_OVERHEAD + ${#PIPELINE_URL} + 45 )); fi
         LOG_BUDGET=$(( 3850 - FIXED_BYTES - LOGS_SHELL_OVERHEAD ))
+        if (( _mxt )); then set -x; fi
 
         if [[ "${PIPELINE_STATUS}" == "Failed" && "${FAILED_COUNT}" -gt 0 ]]; then
           if [[ "${FIXED_BYTES}" -le 3850 && "${LOG_BUDGET}" -gt 120 ]]; then
@@ -753,6 +867,9 @@ spec:
           fi
         fi
 
+        _mxt=0
+        [[ $- == *x* ]] && _mxt=1
+        { set +x; } 2>/dev/null
         if [[ -s "${FAILURE_LOGS_FILE}" ]]; then
           MESSAGE=$(build_message "yes" "yes" "yes" "yes" "yes"); MESSAGE="${MESSAGE%$'\n'}"
         else
@@ -794,6 +911,7 @@ spec:
           echo "WARN: Trimmed oversized message to ${MSG_BYTES}B"
           ACTION_LOG+=("OK|Trimmed oversized message|${MSG_BYTES}B")
         fi
+        if (( _mxt )); then set -x; fi
 
         # BUILD: Tags array (canonical keys deduped, custom tags unique, <=200 chars)
         FAIL_TAGS=""; if [[ "${PIPELINE_STATUS}" == "Failed" ]]; then FAIL_TAGS="yes"; fi
@@ -836,17 +954,23 @@ spec:
         ACTION_LOG+=("OK|Build tags ($(echo "${ALL_TAGS}" | jq length) total)|0s")
 
         # BUILD: Datadog event payload
+        _pxt=0
+        [[ $- == *x* ]] && _pxt=1
+        { set +x; } 2>/dev/null
         DD_PAYLOAD=$(jq -n \
           --arg title "[${PIPELINE_NAME}] ${PIPELINE_STATUS}" --arg text "${MESSAGE}" \
           --arg alert_type "${ALERT_TYPE}" --arg aggregation_key "${NAMESPACE:-unknown}/${PIPELINERUN_NAME:-unknown}" \
           --argjson tags "${ALL_TAGS}" \
           '{title: $title, text: $text, tags: $tags, alert_type: $alert_type, aggregation_key: $aggregation_key}')
+        if [[ -n "${DD_PAYLOAD}" ]]; then
+          echo ""; echo "Datadog event payload:"; echo "${DD_PAYLOAD}" | jq .; echo ""; echo "DD Site: ${DD_SITE}"
+        fi
+        if (( _pxt )); then set -x; fi
 
         if [[ -z "${DD_PAYLOAD}" ]]; then
           echo "WARN: DD_PAYLOAD is empty (jq assembly failed). Skipping POST."
           ACTION_LOG+=("FAILED|Build payload|empty"); FINAL_EXIT_CODE=0; exit 0
         fi
-        echo ""; echo "Datadog event payload:"; echo "${DD_PAYLOAD}" | jq .; echo ""; echo "DD Site: ${DD_SITE}"
         ACTION_LOG+=("OK|Build payload|0s")
 
         # POST: Datadog Events API (xtrace suppressed around credentials)
@@ -856,12 +980,12 @@ spec:
           { set +x; } 2>/dev/null
           if [[ -z "${DD_API_KEY:+set}" ]]; then
             echo "WARN: DD_API_KEY not set (datadog-credentials Secret missing). Skipping POST."
-            ACTION_LOG+=("OK|Skip POST - no DD_API_KEY|0s"); FINAL_EXIT_CODE=0; (( _xt )) && set -x; return 0
+            ACTION_LOG+=("OK|Skip POST - no DD_API_KEY|0s"); FINAL_EXIT_CODE=0; if (( _xt )); then set -x; fi; return 0
           fi
           _http_code=$(curl -s --proto '=https' --tlsv1.2 --connect-timeout 5 --max-time 10 --retry 2 --retry-all-errors \
             -o "${WORK_TMP}/dd-response.json" -w '%{http_code}' -X POST "https://api.${DD_SITE}/api/v1/events" \
             -H "DD-API-KEY: ${DD_API_KEY}" -H "Content-Type: application/json" -d "${DD_PAYLOAD}") || _http_code="000"
-          (( _xt )) && set -x
+          if (( _xt )); then set -x; fi
           if [[ "${_http_code}" -ge 200 && "${_http_code}" -lt 300 ]]; then
             echo "Datadog event sent (HTTP ${_http_code})"; echo "Response: $(cat "${WORK_TMP}/dd-response.json" 2>/dev/null)"
             ACTION_LOG+=("OK|POST to Datadog|HTTP ${_http_code}"); FINAL_EXIT_CODE=0

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Offline 4-layer ATDD suite for datadog/send-datadog-notification.yaml (VMER-2649).
 #
-# Layer 1: Domain scenarios (T-1..T-6-extra)
+# Layer 1: Domain scenarios (T-1..T-7d)
 # Layer 2: Domain DSL assertions (meta JSON, tags, UTF-8/byte budget, secret leak checks)
 # Layer 3: Protocol driver (run_notification_task, mock kubectl/curl, SA token)
 # Layer 4: Runtime YAML extraction (zero duplicated bash from send-datadog-notification.yaml)
@@ -9,11 +9,17 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TASK_FILE="${REPO_ROOT}/datadog/send-datadog-notification.yaml"
+LIB_DIR="${REPO_ROOT}/tests/lib"
 
 if [[ ! -f "${TASK_FILE}" ]]; then
   echo "FAIL: SUT not found: ${TASK_FILE}"
   exit 1
 fi
+
+# shellcheck source=tests/lib/extractor.sh
+source "${LIB_DIR}/extractor.sh"
+# shellcheck source=tests/lib/dd_scenarios_v12.sh
+source "${LIB_DIR}/dd_scenarios_v12.sh"
 
 WORK_ROOT="$(mktemp -d)"
 cleanup_tmp_files() {
@@ -50,11 +56,12 @@ EXTRACTED_SCRIPT="${WORK_ROOT}/extracted-script.sh"
 EXTRACTED_ENV_JSON="${WORK_ROOT}/extracted-env.json"
 EXTRACTED_STEP_JSON="${WORK_ROOT}/extracted-step.json"
 EXTRACTED_PARAMS_JSON="${WORK_ROOT}/extracted-params.json"
+EXTRACTED_META_JSON="${WORK_ROOT}/extracted-meta.json"
 
-python3 - "${TASK_FILE}" "${EXTRACTED_SCRIPT}" "${EXTRACTED_ENV_JSON}" "${EXTRACTED_STEP_JSON}" "${EXTRACTED_PARAMS_JSON}" <<'PYEOF'
+python3 - "${TASK_FILE}" "${EXTRACTED_SCRIPT}" "${EXTRACTED_ENV_JSON}" "${EXTRACTED_STEP_JSON}" "${EXTRACTED_PARAMS_JSON}" "${EXTRACTED_META_JSON}" <<'PYEOF'
 import json, sys, yaml
 
-task_file, script_out, env_out, step_out, params_out = sys.argv[1:6]
+task_file, script_out, env_out, step_out, params_out, meta_out = sys.argv[1:7]
 with open(task_file, "r", encoding="utf-8") as f:
     doc = yaml.safe_load(f)
 
@@ -67,6 +74,8 @@ with open(step_out, "w", encoding="utf-8") as f:
     json.dump({"onError": step.get("onError"), "env": step.get("env", [])}, f)
 with open(params_out, "w", encoding="utf-8") as f:
     json.dump(doc["spec"].get("params", []), f)
+with open(meta_out, "w", encoding="utf-8") as f:
+    json.dump(doc.get("metadata", {}), f)
 PYEOF
 
 assert_task_yaml_static_contract() {
@@ -136,6 +145,10 @@ PYEOF
   else
     fail "static: ${check_out}"
   fi
+
+  local task_ver
+  task_ver=$(jq -r '.labels["app.kubernetes.io/version"] // ""' "${EXTRACTED_META_JSON}" 2>/dev/null || true)
+  assert_eq 'static: metadata.labels["app.kubernetes.io/version"] == "1.2"' "1.2" "${task_ver}"
 }
 
 # ============================================================================
@@ -1973,6 +1986,8 @@ sys.exit(1 if re.search(r"\|\s*\*\*Step\*\*\s*\|\s*foo-x7k\b", t) else 0)
 else
   fail "T-6d misidentified TaskRun name 'foo-x7k' as failed Step"
 fi
+
+run_v12_scenarios
 
 echo "--- ${PASS_COUNT} passed, ${FAIL_COUNT} failed ---"
 [[ "${FAIL_COUNT}" -eq 0 ]]

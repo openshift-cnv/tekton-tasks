@@ -193,6 +193,71 @@ EOF
   assert_meta_jq '(.failureReason | contains("git push exit 128")) and (.failureReason | contains("Non-fatal pre-check warning") | not)' \
     "T-7a-4b completed TaskRun error-summary must not override specific failed TaskRun message"
 
+  # T-7a-4c (L4): Anchored generic-message check when specific message incidentally contains "Task ... failed"
+  setup_case_env "t7a_4c_anchored_generic_msg"
+  cp "${WORK_ROOT}/t7a_1_error_summary_failed/fixture-pipelinerun.json" "${CASE_TMP}/fixture-pipelinerun.json"
+  cat > "${CASE_TMP}/fixture-taskruns.json" <<'EOF'
+{
+  "apiVersion": "tekton.dev/v1",
+  "kind": "TaskRunList",
+  "items": [
+    {
+      "metadata": {"name": "tr-pre-check-warn", "labels": {"tekton.dev/pipelineTask": "pre-check"}},
+      "status": {
+        "conditions": [{"type": "Succeeded", "status": "True", "reason": "Succeeded"}],
+        "results": [{"name": "error-summary", "value": "Non-fatal pre-check warning"}]
+      }
+    },
+    {
+      "metadata": {"name": "tr-db-migrate", "labels": {"tekton.dev/pipelineTask": "db-migrate"}},
+      "status": {
+        "conditions": [{"type": "Succeeded", "status": "False", "reason": "Failed", "message": "Database migration failed: Task queue sync failed on row 42"}],
+        "steps": [{"name": "migrate", "terminated": {"exitCode": 1, "reason": "Error"}}],
+        "results": []
+      }
+    }
+  ]
+}
+EOF
+  run_notification_task "fbc-post-release" "Failed" "fbc-post-release-v4-21-err1" "v4-21-openshift-virtualization-tenant"
+  assert_eq "T-7a-4c exits 0" "0" "${LAST_RUN_EXIT}"
+  assert_meta_jq '(.failureReason | contains("Database migration failed: Task queue sync failed on row 42")) and (.failureReason | contains("Non-fatal pre-check warning") | not)' \
+    "T-7a-4c anchored generic check preserves specific message containing 'Task ... failed'"
+
+  # T-7a-5 (L3): null / missing completionTime deterministic sort_by()
+  setup_case_env "t7a_5_null_completion_time"
+  cp "${WORK_ROOT}/t7a_1_error_summary_failed/fixture-pipelinerun.json" "${CASE_TMP}/fixture-pipelinerun.json"
+  cat > "${CASE_TMP}/fixture-taskruns.json" <<'EOF'
+{
+  "apiVersion": "tekton.dev/v1",
+  "kind": "TaskRunList",
+  "items": [
+    {
+      "metadata": {"name": "tr-timed-fail", "labels": {"tekton.dev/pipelineTask": "timed-task"}},
+      "status": {
+        "completionTime": "2026-12-07T10:00:00Z",
+        "conditions": [{"type": "Succeeded", "status": "False", "reason": "Failed", "message": "\"step-run\" exited with code 1"}],
+        "steps": [{"name": "run", "terminated": {"exitCode": 1, "reason": "Error"}}],
+        "results": [{"name": "error-summary", "value": "Later timed failure"}]
+      }
+    },
+    {
+      "metadata": {"name": "tr-null-completion", "labels": {"tekton.dev/pipelineTask": "null-task"}},
+      "status": {
+        "completionTime": null,
+        "conditions": [{"type": "Succeeded", "status": "False", "reason": "Failed", "message": "\"step-run\" exited with code 1"}],
+        "steps": [{"name": "run", "terminated": {"exitCode": 1, "reason": "Error"}}],
+        "results": [{"name": "error-summary", "value": "Null completionTime failure"}]
+      }
+    }
+  ]
+}
+EOF
+  run_notification_task "fbc-post-release" "Failed" "fbc-post-release-v4-21-err1" "v4-21-openshift-virtualization-tenant"
+  assert_eq "T-7a-5 exits 0" "0" "${LAST_RUN_EXIT}"
+  assert_meta_jq '.failureReason == "Null completionTime failure"' \
+    "T-7a-5 deterministic error-summary selection sorts null completionTime first as empty string"
+
   # ----------------------------------------------------------------------------
   # T-7b: _xt xtrace suppression around fetch_one_log() & enrichment under PARAM_DEBUG="true"
   # ----------------------------------------------------------------------------
@@ -346,6 +411,35 @@ EOF
   assert_eq "T-7b-2b exits 0" "0" "${LAST_RUN_EXIT}"
   assert_zero_secret_leaks "T-7b-2b zero secret leak for PAC_COMMIT_TITLE under debug=true (xtrace + payload)" \
     "SEC_TITLE_XTRACE_22"
+
+  # T-7b-3 (L1): PARAM_TAGS xtrace suppression under PARAM_DEBUG="true"
+  setup_case_env "t7b_3_param_tags_xtrace"
+  cat > "${CASE_TMP}/fixture-pipelinerun.json" <<'EOF'
+{
+  "apiVersion": "tekton.dev/v1",
+  "kind": "PipelineRun",
+  "metadata": {
+    "name": "virt-operator-v4-21-xt-tags",
+    "namespace": "v4-21-openshift-virtualization-tenant",
+    "labels": {
+      "appstudio.openshift.io/application": "virt-operator-v4-21",
+      "appstudio.openshift.io/component": "virt-operator-v4-21"
+    }
+  },
+  "spec": {"params": []},
+  "status": {"conditions": [{"type": "Succeeded", "status": "True", "reason": "Succeeded"}]}
+}
+EOF
+  run_notification_task "build-container" "Succeeded" "virt-operator-v4-21-xt-tags" \
+    "v4-21-openshift-virtualization-tenant" \
+    "application:virt-operator-v4-21,custom_tok:xoxb-111-222-SEC_CALLER_TAG_99,bad_kv:password=SEC_CALLER_KV_88" \
+    "" "" "true" "SUPER_SECRET_DD_KEY_12345"
+  assert_eq "T-7b-3 exits 0" "0" "${LAST_RUN_EXIT}"
+  assert_zero_secret_leaks "T-7b-3 (L1) zero secret leak for PARAM_TAGS under debug=true (xtrace + payload)" \
+    "SEC_CALLER_TAG_99" "SEC_CALLER_KV_88"
+  assert_has_tag "application:virt-operator-v4-21" "T-7b-3 preserves non-secret caller tag application:virt-operator-v4-21"
+  assert_no_tag_prefix "custom_tok:" "T-7b-3 drops secret caller tag custom_tok:"
+  assert_no_tag_prefix "bad_kv:" "T-7b-3 drops secret caller tag bad_kv:"
 
   # ----------------------------------------------------------------------------
   # T-7c: EVENT_TYPE == "push" producer guard on PAC_COMMIT_TITLE in fbc-pipeline
@@ -658,6 +752,110 @@ PYEOF
     fail "T-7d direct sanitize_secrets() pipe failed: ${pipe_out}"
   fi
 
+  # T-7d M2: @-in-password URL userinfo redaction in sanitize_secrets() pipe
+  if m2_pipe_out=$(python3 - "${EXTRACTED_FUNCS}" <<'PYEOF'
+import subprocess, sys
+
+funcs_file = sys.argv[1]
+cases = [
+    (
+        "at_in_password_url",
+        "https://user:p@ss_AT_SECRET@host.example.com/org/repo.git",
+        ["p@ss_AT_SECRET", "AT_SECRET"],
+        ["https://[REDACTED]@host.example.com/org/repo.git"],
+    ),
+    (
+        "at_in_password_json_multi_url",
+        '{"u1":"https://host1","u2":"https://user:p@ss_AT_SEC2@host2/x"}',
+        ["p@ss_AT_SEC2", "AT_SEC2"],
+        ["https://host1", "https://[REDACTED]@host2/x"],
+    ),
+]
+errs = []
+for name, raw, must_hide, must_keep in cases:
+    r = subprocess.run(
+        ["bash", "-c", f'source "{funcs_file}" && sanitize_secrets'],
+        input=raw.encode("utf-8"),
+        capture_output=True,
+    )
+    if r.returncode != 0:
+        errs.append(f"{name}: rc={r.returncode}")
+        continue
+    out = r.stdout.decode("utf-8", errors="replace")
+    for s in must_hide:
+        if s in out:
+            errs.append(f"{name}: leaked {s}")
+    for k in must_keep:
+        if k not in out:
+            errs.append(f"{name}: missing preserved {k} in {out!r}")
+if errs:
+    print("; ".join(errs))
+    sys.exit(1)
+PYEOF
+  ); then
+    pass "T-7d M2 direct sanitize_secrets() pipe redacts @-in-password URL userinfo without cross-URL over-redaction"
+  else
+    fail "T-7d M2 direct sanitize_secrets() pipe failed: ${m2_pipe_out}"
+  fi
+
+  # T-7d L2: passphrase, credentials, "auth":, single/multi-line PEM private keys in sanitize_secrets() pipe
+  if l2_pipe_out=$(python3 - "${EXTRACTED_FUNCS}" <<'PYEOF'
+import subprocess, sys
+
+funcs_file = sys.argv[1]
+cases = [
+    (
+        "passphrase_and_credentials",
+        "GPG_PASSPHRASE=SEC_GPG_1 credentials: SEC_CRED_2 Author: Jane",
+        ["SEC_GPG_1", "SEC_CRED_2"],
+        ["Author: Jane"],
+    ),
+    (
+        "json_auth_not_author",
+        '{"auth":"SEC_DOCKER_AUTH_3","author":"Jane"}',
+        ["SEC_DOCKER_AUTH_3"],
+        ['"author":"Jane"'],
+    ),
+    (
+        "single_line_json_pem",
+        r'{"pem":"-----BEGIN PRIVATE KEY-----\nMIIE_SEC_PEM_4\n-----END PRIVATE KEY-----","ok":"yes"}',
+        ["MIIE_SEC_PEM_4"],
+        ['"ok":"yes"'],
+    ),
+    (
+        "multi_line_pem",
+        "line1\n-----BEGIN RSA PRIVATE KEY-----\nMIIE_SEC_PEM_5\n-----END RSA PRIVATE KEY-----\nline2",
+        ["MIIE_SEC_PEM_5"],
+        ["line1", "line2"],
+    ),
+]
+errs = []
+for name, raw, must_hide, must_keep in cases:
+    r = subprocess.run(
+        ["bash", "-c", f'source "{funcs_file}" && sanitize_secrets'],
+        input=raw.encode("utf-8"),
+        capture_output=True,
+    )
+    if r.returncode != 0:
+        errs.append(f"{name}: rc={r.returncode}")
+        continue
+    out = r.stdout.decode("utf-8", errors="replace")
+    for s in must_hide:
+        if s in out:
+            errs.append(f"{name}: leaked {s}")
+    for k in must_keep:
+        if k not in out:
+            errs.append(f"{name}: missing preserved {k} in {out!r}")
+if errs:
+    print("; ".join(errs))
+    sys.exit(1)
+PYEOF
+  ); then
+    pass "T-7d L2 direct sanitize_secrets() pipe redacts passphrase/credentials/auth/PEM without over-redaction"
+  else
+    fail "T-7d L2 direct sanitize_secrets() pipe failed: ${l2_pipe_out}"
+  fi
+
   if bench_out=$(python3 - "${EXTRACTED_FUNCS}" <<'PYEOF'
 import os, subprocess, sys, time
 
@@ -757,6 +955,182 @@ PYEOF
     pass "T-7d jq paramTags/gitUrl 100KB ReDoS benchmark <100ms (${jq_bench_out})"
   else
     fail "T-7d jq paramTags/gitUrl 100KB ReDoS benchmark failed: ${jq_bench_out}"
+  fi
+
+  # T-7d M1 + L5: jq Oniguruma 100KB ReDoS benchmark across discover_pipelinerun_metadata() + PARAM_TAGS
+  if jq_m1_l5_out=$(python3 - "${EXTRACTED_FUNCS}" "${EXTRACTED_SCRIPT}" <<'PYEOF'
+import json, re, subprocess, sys, time
+
+funcs_src = open(sys.argv[1], encoding="utf-8").read()
+script_src = open(sys.argv[2], encoding="utf-8").read()
+
+m_fn = re.search(r"discover_pipelinerun_metadata\(\)\s*\{(.*?)^\}", funcs_src, re.DOTALL | re.MULTILINE)
+if not m_fn:
+    print("discover_pipelinerun_metadata() not found")
+    sys.exit(1)
+m_pr_jq = re.search(r"pr_meta=\$\(jq -c '(.*?)' \"\$\{WORK_TMP\}/pr\.json\"\)", m_fn.group(1), re.DOTALL)
+if not m_pr_jq:
+    print("jq -c script inside discover_pipelinerun_metadata() not found")
+    sys.exit(1)
+pr_jq_filter = m_pr_jq.group(1)
+
+m_raw_jq = re.search(r"RAW_EXTRA_TAGS_JSON=\$\([^\n]*?\bjq\s+-Rs\s+'(.*?)'", script_src, re.DOTALL)
+if not m_raw_jq:
+    print("RAW_EXTRA_TAGS_JSON jq -Rs filter not found")
+    sys.exit(1)
+raw_tags_filter = m_raw_jq.group(1)
+
+m_extra_jq = re.search(r"EXTRA_TAGS_JSON=\$\(\s*jq\s+-c\s+'(.*?)'", script_src, re.DOTALL)
+if not m_extra_jq:
+    print("EXTRA_TAGS_JSON jq -c filter not found")
+    sys.exit(1)
+extra_tags_filter = m_extra_jq.group(1)
+
+payloads = {
+    "M1_token_100k": "token" * 20000,
+    "M1_password_dot_99k": "password." * 11000,
+    "L5_ws_trim_100k": (" " * 100000) + "x",
+}
+
+errs = []
+max_ms = 0.0
+
+def run_jq_bench(label, args, stdin_bytes):
+    global max_ms
+    t0 = time.perf_counter()
+    try:
+        r = subprocess.run(["jq"] + args, input=stdin_bytes, capture_output=True, timeout=1.0)
+    except subprocess.TimeoutExpired:
+        errs.append(f"{label}: timeout>=1000ms")
+        return
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    max_ms = max(max_ms, elapsed_ms)
+    if r.returncode != 0:
+        errs.append(f"{label}: rc={r.returncode}")
+    elif elapsed_ms >= 100.0:
+        errs.append(f"{label}: {elapsed_ms:.1f}ms>=100ms")
+
+for pname, pval in payloads.items():
+    pr_doc = json.dumps({
+        "apiVersion": "tekton.dev/v1",
+        "kind": "PipelineRun",
+        "metadata": {"name": "pr-m1-l5", "namespace": "ns", "labels": {}},
+        "spec": {"params": [{"name": "notes", "value": pval}]},
+        "status": {"conditions": [{"type": "Succeeded", "status": "True", "reason": "Succeeded"}]},
+    }).encode("utf-8")
+    run_jq_bench(f"paramTags/{pname}", ["-c", pr_jq_filter], pr_doc)
+
+    raw_in = (pval if pname == "L5_ws_trim_100k" else ("k:" + pval)).encode("utf-8")
+    run_jq_bench(f"RAW_EXTRA_TAGS_JSON/{pname}", ["-Rs", raw_tags_filter], raw_in)
+
+    extra_in = json.dumps(["k:" + pval]).encode("utf-8")
+    run_jq_bench(f"EXTRA_TAGS_JSON/{pname}", ["-c", extra_tags_filter], extra_in)
+
+if errs:
+    print("; ".join(errs))
+    sys.exit(1)
+print(f"max={max_ms:.1f}ms")
+PYEOF
+  ); then
+    pass "T-7d M1+L5 jq 100KB ReDoS benchmark <100ms across paramTags/RAW_EXTRA_TAGS_JSON/EXTRA_TAGS_JSON (${jq_m1_l5_out})"
+  else
+    fail "T-7d M1+L5 jq 100KB ReDoS benchmark failed: ${jq_m1_l5_out}"
+  fi
+
+  # T-7d M2 E2E: @-in-password URL userinfo redaction across git-url, paramTags, PARAM_TAGS, and logs
+  setup_case_env "t7d_m2_at_userinfo_e2e"
+  python3 - "${CASE_TMP}/fixture-pipelinerun.json" "${COMMIT_40}" <<'PYEOF'
+import json, sys
+
+pr = {
+    "apiVersion": "tekton.dev/v1",
+    "kind": "PipelineRun",
+    "metadata": {
+        "name": "virt-operator-v4-21-at-userinfo",
+        "namespace": "v4-21-openshift-virtualization-tenant",
+        "labels": {
+            "appstudio.openshift.io/application": "virt-operator-v4-21",
+            "appstudio.openshift.io/component": "virt-operator-v4-21",
+        },
+        "annotations": {
+            "build.appstudio.redhat.com/commit_sha": sys.argv[2],
+            "build.appstudio.redhat.com/pull_request_number": "42",
+        },
+    },
+    "spec": {
+        "params": [
+            {"name": "git-url", "value": "https://user:p@ss_AT_SECRET@host.example.com/org/repo.git"},
+            {"name": "param_u2", "value": "https://user:p@ss_AT_SEC2@host2/x"},
+            {"name": "param_urls", "value": '{"u1":"https://host1","u2":"https://user:p@ss_AT_SEC2@host2/x"}'},
+        ]
+    },
+    "status": {
+        "conditions": [
+            {
+                "type": "Succeeded",
+                "status": "False",
+                "reason": "Failed",
+                "message": "clone https://user:p@ss_AT_SECRET@host.example.com/org/repo.git failed",
+            }
+        ]
+    },
+}
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    json.dump(pr, f)
+PYEOF
+  cat > "${CASE_TMP}/fixture-taskruns.json" <<'EOF'
+{
+  "apiVersion": "tekton.dev/v1",
+  "kind": "TaskRunList",
+  "items": [
+    {
+      "metadata": {"name": "tr-m2-at", "labels": {"tekton.dev/pipelineTask": "clone-repository"}},
+      "status": {
+        "podName": "pod-t7d-m2",
+        "conditions": [{"type": "Succeeded", "status": "False", "reason": "Failed", "message": "clone https://user:p@ss_AT_SECRET@host.example.com/org/repo.git failed"}],
+        "steps": [{"name": "clone", "terminated": {"exitCode": 1, "reason": "Error"}}]
+      }
+    }
+  ]
+}
+EOF
+  mkdir -p "${CASE_TMP}/fixture-logs/pod-t7d-m2"
+  cat > "${CASE_TMP}/fixture-logs/pod-t7d-m2/step-clone.log" <<'EOF'
+fatal: unable to access https://user:p@ss_AT_SECRET@host.example.com/org/repo.git
+{"u1":"https://host1","u2":"https://user:p@ss_AT_SEC2@host2/x"}
+EOF
+  run_notification_task "build-container" "Failed" "virt-operator-v4-21-at-userinfo" \
+    "v4-21-openshift-virtualization-tenant" \
+    "custom_git:https://user:p@ss_AT_SECRET@host.example.com/org/repo.git,custom_u2:https://user:p@ss_AT_SEC2@host2/x" \
+    "" "" "true"
+  assert_eq "T-7d M2 E2E exits 0" "0" "${LAST_RUN_EXIT}"
+  assert_zero_secret_leaks "T-7d M2 E2E zero leaks of @-in-password secrets across run-output.log and captured-dd-payload.json" \
+    "p@ss_AT_SECRET" "AT_SECRET" "p@ss_AT_SEC2" "AT_SEC2"
+  assert_has_tag "param_git-url:https://host.example.com/org/repo.git" \
+    "T-7d M2 E2E paramTags preserves https://host.example.com/org/repo.git"
+  assert_has_tag "param_param_u2:https://host2/x" \
+    "T-7d M2 E2E paramTags preserves https://host2/x"
+  assert_has_tag "custom_git:https://host.example.com/org/repo.git" \
+    "T-7d M2 E2E PARAM_TAGS preserves https://host.example.com/org/repo.git"
+  assert_has_tag "custom_u2:https://host2/x" \
+    "T-7d M2 E2E PARAM_TAGS preserves https://host2/x"
+  if [[ -s "${CASE_TMP}/captured-dd-payload.json" ]] && python3 -c '
+import json, sys
+t = json.load(open(sys.argv[1], encoding="utf-8")).get("text", "")
+req = [
+    "https://[REDACTED]@host.example.com/org/repo.git",
+    "https://host1",
+    "https://[REDACTED]@host2/x",
+    "https://host.example.com/org/repo.git/-/merge_requests/42",
+]
+missing = [r for r in req if r not in t]
+if missing:
+    print("missing: " + ", ".join(missing))
+    sys.exit(1)
+' "${CASE_TMP}/captured-dd-payload.json"; then
+    pass "T-7d M2 E2E preserves redacted URLs in sed logs and stripped URLs in jq links"
+  else
+    fail "T-7d M2 E2E payload missing expected preserved URLs"
   fi
 
   # T-7d malformed pr.json .status.results: "not-an-array" resilience (C4-3)

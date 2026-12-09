@@ -183,19 +183,26 @@ spec:
 
         sanitize_fences() { sed -e 's/```/'\'''\'''\''/g' -e 's/%%%/% % %/g'; }
 
+        jq() {
+          if command -v timeout >/dev/null 2>&1; then timeout 10 command jq "$@"; else command jq "$@"; fi
+        }
+
         sanitize_secrets() {
           local _sxt=0 _rc=0
           [[ $- == *x* ]] && _sxt=1
           { set +x; } 2>/dev/null
-          local _s_keys='dd[-_]?api[-_]?key|dd[-_]?application[-_]?key|dd[-_]?app[-_]?key|private[-_]?token|api[-_]?key|app[-_]?key|client[-_]?secret|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|bearer[-_]?token|token|password|passwd|pwd|secret|authorization|webhook[-_]?url'
+          local _s_keys='dd[-_]?api[-_]?key|dd[-_]?application[-_]?key|dd[-_]?app[-_]?key|private[-_]?token|api[-_]?key|app[-_]?key|client[-_]?secret|access[-_]?token|refresh[-_]?token|auth[-_]?token|id[-_]?token|bearer[-_]?token|token|password|passwd|pwd|secret|passphrase|credentials?|authorization|webhook[-_]?url'
           local _s_key_id="[A-Za-z0-9_.-]*(${_s_keys})[A-Za-z0-9_.-]*"
           LC_ALL=C sed -E \
-            -e 's~(https?://)[^/@[:space:]]+@~\1[REDACTED]@~g' \
+            -e 's/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*-----END [A-Z0-9 ]*PRIVATE KEY-----/[REDACTED PRIVATE KEY]/g' \
+            -e '/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/,/-----END [A-Z0-9 ]*PRIVATE KEY-----/c\[REDACTED PRIVATE KEY]' \
+            -e 's/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*/[REDACTED PRIVATE KEY]/g' \
+            -e 's~(https?://)[^/[:space:]"'\''<>()]+@~\1[REDACTED]@~g' \
             -e 's~(https?://hooks\.slack(-gov)?\.com/(services|workflows)/)[A-Za-z0-9_/-]+~\1[REDACTED]~gI' \
-            -e 's/("'"${_s_key_id}"'"[[:space:]]*:[[:space:]]*")([^"\\]|\\.)+(")/\1[REDACTED]\4/gI' \
-            -e 's/('\'''"${_s_key_id}"''\''[[:space:]]*:[[:space:]]*'\'')([^'\''\\]|\\.)+('\'')/\1[REDACTED]\4/gI' \
-            -e 's/(\\"'"${_s_key_id}"'\\"[[:space:]]*:[[:space:]]*\\")([^"\\]|\\\\\\"|\\[^"])+(\\")/\1[REDACTED]\4/gI' \
-            -e 's/("'"${_s_key_id}"'"[[:space:]]*:[[:space:]]*")[^"]+$/\1[REDACTED]/gI' \
+            -e 's/("('"${_s_key_id}"'|auth)"[[:space:]]*:[[:space:]]*")([^"\\]|\\.)+(")/\1[REDACTED]\5/gI' \
+            -e 's/('\''('"${_s_key_id}"'|auth)'\''[[:space:]]*:[[:space:]]*'\'')([^'\''\\]|\\.)+('\'')/\1[REDACTED]\5/gI' \
+            -e 's/(\\"('"${_s_key_id}"'|auth)\\"[[:space:]]*:[[:space:]]*\\")([^"\\]|\\\\\\"|\\[^"])+(\\")/\1[REDACTED]\5/gI' \
+            -e 's/("('"${_s_key_id}"'|auth)"[[:space:]]*:[[:space:]]*")[^"]+$/\1[REDACTED]/gI' \
             -e 's/(Bearer|Basic)[[:space:]]+[A-Za-z0-9._~+:\/=-]+/\1 [REDACTED]/gI' \
             -e 's/('"${_s_key_id}"'[[:space:]]*[:=][[:space:]]*)"([^"\\]|\\.)+"/\1"[REDACTED]"/gI' \
             -e 's/('"${_s_key_id}"'[[:space:]]*[:=][[:space:]]*)'\''([^'\''\\]|\\.)+'\''/\1'\''[REDACTED]'\''/gI' \
@@ -263,7 +270,7 @@ spec:
               component: ([$lbl["appstudio.openshift.io/component"] | select(type == "string" and length > 0)][0] // "unknown"),
               eventType: ([$lbl["pipelinesascode.tekton.dev/event-type"] | select(type == "string" and length > 0)][0] // "unknown"),
               prNumber: ([$ann["build.appstudio.redhat.com/pull_request_number"] | select(type == "string" or type == "number") | tostring][0] // ""),
-              gitUrl: (([prm("git-url"), prm("repo-url")][0] // "") | gsub("(?<s1>https?://)[^/@\\s]+@"; "\(.s1)")),
+              gitUrl: (([prm("git-url"), prm("repo-url")][0] // "") | gsub("(?<s1>https?://)[^/\\s\"\u0027<>()]+@"; "\(.s1)")),
               prMessage: ([($st.conditions | arr)[] | objects | select(.type=="Succeeded") | .message | select(type == "string")][0] // ""),
               prReason: ([($st.conditions | arr)[] | objects | select(.type=="Succeeded") | .reason | select(type == "string")][0] // ""),
               imageUrl: ([res("IMAGE_URL"), prm("output-image")][0] // ""),
@@ -278,8 +285,8 @@ spec:
                 ($ann["build.appstudio.redhat.com/commit_message"] | select(type == "string" and length > 0))][0] // ""),
               paramTags: [((.spec | obj).params | arr)[] | objects | select(.value | type == "string" and length > 0) |
                 select(.name | select(type == "string") | test("secret|token|key|password|passwd|pwd|auth|credential|passphrase|cert|private|pem|bearer|jwt|vault|signing|gpg|ssh|webhook|pat|dockerconfig|dsn"; "i") | not) |
-                (.value | gsub("(?<s1>https?://)[^/@\\s]+@"; "\(.s1)")) as $v |
-                select($v | test("gh[pousr]_|github_pat_|glpat-|hvs\\.|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16}|(?i:bearer|basic)\\s+|hooks\\.slack(-gov)?\\.com/(services|workflows)/|eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|(?i:(?:api[_-]?key|app[_-]?key|token|password|passwd|pwd|secret|webhook[_-]?url)[A-Za-z0-9_.-]*\\\\?[\"\u0027]?\\s*[:=])") | not) |
+                (.value | gsub("(?<s1>https?://)[^/\\s\"\u0027<>()]+@"; "\(.s1)")) as $v |
+                select(($v[:1024]) | test("gh[pousr]_|github_pat_|glpat-|hvs\\.|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?i:bearer|basic)\\s+|hooks\\.slack(-gov)?\\.com/(services|workflows)/|eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|(?i:(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{0,64}(?:api[_-]?key|app[_-]?key|token|password|passwd|pwd|secret|passphrase|credentials?|webhook[_-]?url)[A-Za-z0-9_.-]{0,64}\\\\?[\"\u0027]?(?<!\\s)\\s*[:=])|(?i:\\\\?[\"\u0027]auth\\\\?[\"\u0027](?<!\\s)\\s*:)") | not) |
                 "param_\(.name):\($v | gsub("[\\n\\r,]"; "_") | if length > 100 then .[:100] + "…" else . end)" |
                 if length > 200 then .[:200] else . end]
             }' "${WORK_TMP}/pr.json") || pr_meta="{}"; } 2>/dev/null
@@ -327,37 +334,43 @@ spec:
         fi
 
         # PARSE: Caller tags & early fallbacks
-        RAW_EXTRA_TAGS_JSON="[]"; EXTRA_TAGS_JSON="[]"
-        if [[ -n "${PARAM_TAGS:-}" ]]; then
-          RAW_EXTRA_TAGS_JSON=$(printf '%s' "${PARAM_TAGS}" | jq -Rs 'rtrimstr("\n") | split(",") | map(gsub("^\\s+|\\s+$"; "")) | map(select(length > 0))' 2>/dev/null) || RAW_EXTRA_TAGS_JSON="[]"
-          EXTRA_TAGS_JSON=$(jq -c '
-            map(select(test(":(dummy|unknown|n/a|none|null)?$"; "i") | not)) |
-            map(
-              gsub("(?<s1>https?://)[^/@\\s]+@"; "\(.s1)") |
-              (split(":")[0]) as $tk |
-              (if contains(":") then sub("^[^:]+:"; "") else . end) as $tv |
-              select($tk | test("(^|[-_])(secret|token|key|password|passwd|pwd|auth|credential|passphrase|cert|private|pem|bearer|jwt|vault|signing|gpg|ssh|webhook|pat|dockerconfig|dsn)([-_]|$)"; "i") | not) |
-              select($tv | test("gh[pousr]_|github_pat_|glpat-|hvs\\.|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16}|(?i:bearer|basic)\\s+|hooks\\.slack(-gov)?\\.com/(services|workflows)/|eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|(?i:(?:api[_-]?key|app[_-]?key|token|password|passwd|pwd|secret|webhook[_-]?url)[A-Za-z0-9_.-]*\\\\?[\"\u0027]?\\s*[:=])") | not)
-            )' <<< "${RAW_EXTRA_TAGS_JSON}" 2>/dev/null) || EXTRA_TAGS_JSON="[]"
-        fi
-
         tag_value() {
           local key="$1" src="${2:-${EXTRA_TAGS_JSON}}"
           jq -r --arg k "${key}" 'map(select(startswith($k + ":"))) | first // "" | sub("^[^:]+:"; "")' <<< "${src}" 2>/dev/null
         }
 
-        TAG_DUMMY_SKIP=""
-        RAW_TAG_BUNDLE_ID=$(tag_value "bundle_id" "${RAW_EXTRA_TAGS_JSON}")
-        if [[ -z "${RAW_TAG_BUNDLE_ID}" ]]; then RAW_TAG_BUNDLE_ID=$(tag_value "hco_bundle_version" "${RAW_EXTRA_TAGS_JSON}"); fi
-        RAW_TAG_CHANNEL=$(tag_value "channel" "${RAW_EXTRA_TAGS_JSON}")
-        if [[ "${RAW_TAG_BUNDLE_ID,,}" == "dummy" || "${RAW_TAG_CHANNEL,,}" == "dummy" ]]; then TAG_DUMMY_SKIP="dummy-bundle"; fi
-
-        TAG_APP=$(tag_value "application"); TAG_COMPONENT=$(tag_value "component")
-        TAG_VERSION=$(tag_value "cnv_version")
-        if [[ -z "${TAG_VERSION}" ]]; then TAG_VERSION=$(tag_value "version"); fi
-        TAG_RELEASE_NAME=$(tag_value "release_name"); TAG_BUNDLE_ID=$(tag_value "bundle_id")
-        if [[ -z "${TAG_BUNDLE_ID}" ]]; then TAG_BUNDLE_ID=$(tag_value "hco_bundle_version"); fi
-        TAG_CHANNEL=$(tag_value "channel"); TAG_SKIP_REASON=$(tag_value "skip_reason")
+        parse_caller_tags() {
+          local _txt_tags=0
+          [[ $- == *x* ]] && _txt_tags=1
+          { set +x; } 2>/dev/null
+          RAW_EXTRA_TAGS_JSON="[]"; EXTRA_TAGS_JSON="[]"
+          if [[ -n "${PARAM_TAGS:-}" ]]; then
+            RAW_EXTRA_TAGS_JSON=$(printf '%s' "${PARAM_TAGS}" | jq -Rs 'rtrimstr("\n") | split(",") | map(gsub("^\\s+|(?<!\\s)\\s+$"; "")) | map(select(length > 0))' 2>/dev/null) || RAW_EXTRA_TAGS_JSON="[]"
+            EXTRA_TAGS_JSON=$(jq -c '
+              map(select(test(":(dummy|unknown|n/a|none|null)?$"; "i") | not)) |
+              map(
+                gsub("(?<s1>https?://)[^/\\s\"\u0027<>()]+@"; "\(.s1)") |
+                (split(":")[0]) as $tk |
+                (if contains(":") then sub("^[^:]+:"; "") else . end) as $tv |
+                select($tk | test("(^|[-_])(secret|token|key|password|passwd|pwd|auth|credential|passphrase|cert|private|pem|bearer|jwt|vault|signing|gpg|ssh|webhook|pat|dockerconfig|dsn)([-_]|$)"; "i") | not) |
+                select(($tv[:1024]) | test("gh[pousr]_|github_pat_|glpat-|hvs\\.|xox[baprs]-[A-Za-z0-9-]+|AKIA[0-9A-Z]{16}|-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----|(?i:bearer|basic)\\s+|hooks\\.slack(-gov)?\\.com/(services|workflows)/|eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|(?i:(?<![A-Za-z0-9_.-])[A-Za-z0-9_.-]{0,64}(?:api[_-]?key|app[_-]?key|token|password|passwd|pwd|secret|passphrase|credentials?|webhook[_-]?url)[A-Za-z0-9_.-]{0,64}\\\\?[\"\u0027]?(?<!\\s)\\s*[:=])|(?i:\\\\?[\"\u0027]auth\\\\?[\"\u0027](?<!\\s)\\s*:)") | not)
+              )' <<< "${RAW_EXTRA_TAGS_JSON}" 2>/dev/null) || EXTRA_TAGS_JSON="[]"
+          fi
+          TAG_DUMMY_SKIP=""
+          RAW_TAG_BUNDLE_ID=$(tag_value "bundle_id" "${RAW_EXTRA_TAGS_JSON}")
+          if [[ -z "${RAW_TAG_BUNDLE_ID}" ]]; then RAW_TAG_BUNDLE_ID=$(tag_value "hco_bundle_version" "${RAW_EXTRA_TAGS_JSON}"); fi
+          RAW_TAG_CHANNEL=$(tag_value "channel" "${RAW_EXTRA_TAGS_JSON}")
+          if [[ "${RAW_TAG_BUNDLE_ID,,}" == "dummy" || "${RAW_TAG_CHANNEL,,}" == "dummy" ]]; then TAG_DUMMY_SKIP="dummy-bundle"; fi
+          TAG_APP=$(tag_value "application"); TAG_COMPONENT=$(tag_value "component")
+          TAG_VERSION=$(tag_value "cnv_version")
+          if [[ -z "${TAG_VERSION}" ]]; then TAG_VERSION=$(tag_value "version"); fi
+          TAG_RELEASE_NAME=$(tag_value "release_name"); TAG_BUNDLE_ID=$(tag_value "bundle_id")
+          if [[ -z "${TAG_BUNDLE_ID}" ]]; then TAG_BUNDLE_ID=$(tag_value "hco_bundle_version"); fi
+          TAG_CHANNEL=$(tag_value "channel"); TAG_SKIP_REASON=$(tag_value "skip_reason")
+          unset RAW_EXTRA_TAGS_JSON RAW_TAG_BUNDLE_ID RAW_TAG_CHANNEL
+          if (( _txt_tags )); then set -x; fi
+        }
+        parse_caller_tags
 
         if [[ "${APPLICATION}" == "unknown" && -n "${TAG_APP}" ]]; then APPLICATION="${TAG_APP}"; fi
         if [[ "${COMPONENT}" == "unknown" && -n "${TAG_COMPONENT}" ]]; then COMPONENT="${TAG_COMPONENT}"; fi
@@ -398,7 +411,7 @@ spec:
               cloneCommit: ([$items[] | select((((.metadata | obj).labels | obj)["tekton.dev/pipelineTask"] // "") | test("^clone-repository")) | (res("CHAINS-GIT_COMMIT"), res("commit")) | valid_str][0] // ""),
               cves: (if ($scans | length) == 0 then "" else ($scans | fmt_cve("vulnerabilities")) end),
               unpatchedCves: (if ($scans | length) == 0 then "" else ($scans | fmt_cve("unpatched_vulnerabilities")) end),
-              pcpBundle: ([$items[] | select((((.metadata | obj).labels | obj)["tekton.dev/pipelineTask"] // "") == "parse-core-params") | res("SCRIPT_OUTPUT") | select(type == "string") | gsub("^\\s+|\\s+$"; "") | select(length > 0)][0] // ""),
+              pcpBundle: ([$items[] | select((((.metadata | obj).labels | obj)["tekton.dev/pipelineTask"] // "") == "parse-core-params") | res("SCRIPT_OUTPUT") | select(type == "string") | gsub("^\\s+|(?<!\\s)\\s+$"; "") | select(length > 0)][0] // ""),
               collectStatus: {
                 present: ($cs != null),
                 bundle: (if $cs != null then ($cs | [res("bundle-version") | select(type == "string")][0] // "") else "" end),
@@ -413,8 +426,8 @@ spec:
                 channel: ([$items[] | res("channel") | select(type == "string" and length > 0)][0] // "")
               },
               errorSummary: ((
-                [$items[] | select(any(((.status | obj).conditions | arr)[]?; objects | .type=="Succeeded" and .status=="False")) | res("error-summary") | select(type == "string") | gsub("^\\s+|\\s+$"; "") | valid_str] +
-                [$items[] | select(any(((.status | obj).conditions | arr)[]?; objects | .type=="Succeeded" and .status=="False") | not) | res("error-summary") | select(type == "string") | gsub("^\\s+|\\s+$"; "") | valid_str]
+                [$items[] | select(any(((.status | obj).conditions | arr)[]?; objects | .type=="Succeeded" and .status=="False")) | res("error-summary") | select(type == "string") | gsub("^\\s+|(?<!\\s)\\s+$"; "") | valid_str] +
+                [$items[] | select(any(((.status | obj).conditions | arr)[]?; objects | .type=="Succeeded" and .status=="False") | not) | res("error-summary") | select(type == "string") | gsub("^\\s+|(?<!\\s)\\s+$"; "") | valid_str]
               )[0] // "")
             }' "${WORK_TMP}/taskruns.json" 2>/dev/null) || tr_meta="{}"
 
@@ -487,7 +500,7 @@ spec:
                 [($st.initContainers | arr)[] | objects | select((.terminated | obj).exitCode != null and (.terminated | obj).exitCode != 0)])[0] as $fc |
                (([($sp.params | arr)[] | objects | select(.name=="PLATFORM" or .name=="image-platform" or .name=="image-arch" or .name=="platform") | .value | select(type == "string" and length > 0)][0]) //
                 ([($md.labels | obj)["PLATFORM"], ($md.labels | obj)["image-platform"], ($md.labels | obj)["image-arch"], ($md.labels | obj)["build.appstudio.redhat.com/platform"]] | map(select(type == "string" and length > 0))[0]) // "") as $plat |
-               ([((($st.results | arr) + ($st.taskResults | arr))[] | objects | select(.name=="error-summary") | .value | select(type == "string") | gsub("^\\s+|\\s+$"; "") | valid_str)][0] // "") as $err_sum |
+               ([((($st.results | arr) + ($st.taskResults | arr))[] | objects | select(.name=="error-summary") | .value | select(type == "string") | gsub("^\\s+|(?<!\\s)\\s+$"; "") | valid_str)][0] // "") as $err_sum |
                {
                  task: ([($md.labels | obj)["tekton.dev/pipelineTask"] | select(type == "string" and length > 0)][0] // "unknown"),
                  platform: $plat, message: $clean_msg,
@@ -523,7 +536,7 @@ spec:
 
           local eff_err_summary="${first_err_summary}"
           if [[ -z "${eff_err_summary}" && -n "${TASKRUN_ERROR_SUMMARY}" ]]; then
-            if [[ -z "${first_tr_msg}" || "${first_tr_msg}" =~ (exited[[:space:]]+with[[:space:]]+code[[:space:]]+[0-9]+|Task[[:space:]].*failed) ]]; then
+            if [[ -z "${first_tr_msg}" || "${first_tr_msg}" =~ ^(\"?step-[^\"]+\"?[[:space:]]+exited[[:space:]]+with[[:space:]]+code[[:space:]]+[0-9]+|Task[[:space:]]+[^[:space:]:]+[[:space:]]+failed|containers[[:space:]]+with[[:space:]]+unready|termination[[:space:]]+reason) ]]; then
               eff_err_summary="${TASKRUN_ERROR_SUMMARY}"
             fi
           fi
@@ -543,7 +556,7 @@ spec:
           fi
           if [[ -z "${raw_meta_reason}" ]]; then raw_meta_reason="Task ${FAILED_TASK} failed (${FAILED_REASON}, exit ${FAILED_EXIT_CODE})"; fi
           FAILURE_REASON_META=$(printf '%s' "${raw_meta_reason}" | sanitize_utf8 | sanitize_secrets | sanitize_fences | jq -Rs '
-            gsub("[\\r\\n\\t]+"; " ") | gsub("^\\s+|\\s+$"; "") | if length > 300 then .[:297] + "..." else . end' -r)
+            gsub("[\\r\\n\\t]+"; " ") | gsub("^\\s+|(?<!\\s)\\s+$"; "") | if length > 300 then .[:297] + "..." else . end' -r)
           unset first_tr_msg first_tr_task first_err_summary eff_err_summary snippet_src raw_meta_reason _ff
           if (( _dxt )); then set -x; fi
 

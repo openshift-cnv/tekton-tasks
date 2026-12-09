@@ -7,7 +7,7 @@
 set -euo pipefail
 
 REPO_ROOT="${S3B_REPO_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
-EXP_SHA="b9392e9cbb31fd9d9ed87296d6d92881311410a7"; EXP_URL="https://github.com/openshift-cnv/tekton-tasks.git"
+EXP_SHA="919a7bdf747c382ac229df0ea7cf06b0fbb8ec55"; EXP_URL="https://github.com/openshift-cnv/tekton-tasks.git"
 EXP_PATH="datadog/send-datadog-notification.yaml"; TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/s3b-ub-dd.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 PASS_COUNT=0; FAIL_COUNT=0

@@ -1,7 +1,7 @@
 # pipelines/update-bundle.yaml
 # @ai-rules:
-# 1. [Security]: finally.notify-datadog is pinned to b9392e9cbb31fd9d9ed87296d6d92881311410a7
-#    (v1.1, onError: continue, timeout: "5m", 0 debug params per CWE-532; VMER-2654).
+# 1. [Security]: finally.notify-datadog is pinned to 919a7bdf747c382ac229df0ea7cf06b0fbb8ec55
+#    (v1.2, onError: continue, timeout: "5m", 0 debug params per CWE-532; VMER-2654).
 # 2. [Gotcha]: Never pass --request-timeout on bare in-cluster kubectl (kubectl v1.27.2
 #    kubernetes#118361 bypasses InClusterConfig to localhost:8080; wrap with Linux timeout).
 # 3. [Constraint]: Legacy oauth2:${GITLAB_TOKEN}@ clone/push (L220-229), fail-fast FINAL_EXIT_CODE="",
@@ -889,7 +889,7 @@ spec:
           - name: url
             value: "https://github.com/openshift-cnv/tekton-tasks.git"
           - name: revision
-            value: b9392e9cbb31fd9d9ed87296d6d92881311410a7
+            value: 919a7bdf747c382ac229df0ea7cf06b0fbb8ec55
           - name: pathInRepo
             value: datadog/send-datadog-notification.yaml
 

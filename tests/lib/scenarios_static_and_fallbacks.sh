@@ -220,7 +220,7 @@ if "skip_reason:$(tasks.get-info.results.skip-reason)" not in tags_val:
 if f"{sm}_status" in tags_val or f"{sm}-status" in tags_val:
     errs.append(f"notify-datadog tags must not reference {sm}_status")
 dd_ref_params = {p.get("name"): str(p.get("value", "")) for p in ((dd.get("taskRef") or {}).get("params") or [])}
-expected_dd_rev = "b9392e9cbb31fd9d9ed87296d6d92881311410a7"
+expected_dd_rev = "919a7bdf747c382ac229df0ea7cf06b0fbb8ec55"
 if dd_ref_params.get("revision") != expected_dd_rev:
     errs.append(f"notify-datadog taskRef revision expected {expected_dd_rev!r}, got {dd_ref_params.get('revision')!r}")
 

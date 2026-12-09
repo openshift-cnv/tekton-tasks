@@ -18,8 +18,8 @@
 #    OCI tag/@sha256: hco-bundle-url, and one of 4 channels (candidate, stable, dev-preview, nightly).
 #    Konflux EC owns commit provenance while allowed_git_repo_re enforces Snapshot git repo URL hygiene;
 #    Attempt-1+ payload lane downgrade guard fails closed unless task-local allow_lane_downgrade="true".
-# 5. [Security]: finally.notify-datadog (onError: continue) is pinned to b9392e9cbb31fd9d9ed87296d6d92881311410a7
-#    (v1.1, VMER-2649, where PARAM_TAGS env: and kctl() _xt xtrace suppression are active; keep 0 debug params).
+# 5. [Security]: finally.notify-datadog (onError: continue) is pinned to 919a7bdf747c382ac229df0ea7cf06b0fbb8ec55
+#    (v1.2, VMER-2649, where PARAM_TAGS env: and kctl() _xt xtrace suppression are active; keep 0 debug params).
 #    Bind all Tekton params/context via env: (0 envFrom), place all optional: true secretKeyRef entries strictly
 #    AFTER all value: entries to prevent kubelet $(VAR) secret expansion, and guard secrets with GIT_ASKPASS,
 #    _xt, and quoted "${tok}" redaction (cnv-ci-release-token, slack-cnv-ci-release).
@@ -898,7 +898,7 @@ spec:
           - name: url
             value: "https://github.com/openshift-cnv/tekton-tasks.git"
           - name: revision
-            value: b9392e9cbb31fd9d9ed87296d6d92881311410a7
+            value: 919a7bdf747c382ac229df0ea7cf06b0fbb8ec55
           - name: pathInRepo
             value: datadog/send-datadog-notification.yaml
 

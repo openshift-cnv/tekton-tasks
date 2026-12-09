@@ -5,9 +5,9 @@ Tekton `v1` pipelines and tasks for OpenShift Virtualization (CNV) Konflux build
 ## Branch & Directory Layout
 
 - **Active release branch:** `fbc-postrelease` (consumed via Tekton git resolver by all **30** Konflux `ReleasePlan`s in `cnv-fbc-tenant` on `stone-prd-rh01`, and resolved live by **854** `stone-prod-p02` `update-bundle` `ReleasePlan`/`ReleasePlanAdmission` CRs running as `SA/hco-updater-sa` across 17 `v*-openshift-virtualization-tenant` namespaces).
-- **`fbc/fbc-post-release.yaml`**: Post-release pipeline (`tasks[get-info].timeout: "30m"` inside the live `2h0m0s` pipeline timeout) for FBC index builds -- handles catalog-only `'dummy'` skips, closed-loop `ManagedPipelineProcessed != True` failure reporting (`notify-datadog` `@b9392e9` `v1.1` + hardened Slack `TaskRun`/`Snapshot`/`Release` fallback), and `GIT_ASKPASS` + `allow_lane_downgrade`-gated Attempt-1+ lane downgrade protection across 5x jittered idempotent payload updates to `openshift-cnv/cnv-fbc-payloads-new`.
+- **`fbc/fbc-post-release.yaml`**: Post-release pipeline (`tasks[get-info].timeout: "30m"` inside the live `2h0m0s` pipeline timeout) for FBC index builds -- handles catalog-only `'dummy'` skips, closed-loop `ManagedPipelineProcessed != True` failure reporting (`notify-datadog` `@919a7bd` `v1.2` + hardened Slack `TaskRun`/`Snapshot`/`Release` fallback), and `GIT_ASKPASS` + `allow_lane_downgrade`-gated Attempt-1+ lane downgrade protection across 5x jittered idempotent payload updates to `openshift-cnv/cnv-fbc-payloads-new`.
 - **`pipelines/update-bundle.yaml`**: HCO bundle snapshot hydration and OCI release chart publishing pipeline.
-- **`datadog/send-datadog-notification.yaml`**: Shared Datadog `v1.1` (`b9392e9`, `VMER-2649`) event & `1500`B log-tail notification task.
+- **`datadog/send-datadog-notification.yaml`**: Shared Datadog `v1.2` (`919a7bd`, `VMER-2649`) event & `1500`B log-tail notification task.
 - **`Docs/`**: Pre-refactor inventories and design documentation (`Docs/fbc-post-release-pre-refactor-inventory.md`).
 - **`tests/`**: Offline 4-layer ATDD test suites (`tests/*.sh`, `tests/lib/*`).
 

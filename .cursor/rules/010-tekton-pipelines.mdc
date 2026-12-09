@@ -1,0 +1,81 @@
+---
+description: Guidelines for Tekton pipeline development with resilient execution patterns
+alwaysApply: true
+---
+
+# Tekton Tasks Repository Guidelines
+
+## Repository Overview
+
+This repository contains Tekton pipelines and tasks for OpenShift Virtualization CI/CD workflows. All pipelines follow the **Resilient Execution Layer** pattern for observability, bounded timeouts, and closed-loop failure reporting.
+
+## Key Patterns
+
+### Resilient Execution Layer & Exit Modes
+
+Every pipeline step MUST include:
+
+1. **Execution Layer Header** -- Choose the explicit exit mode for the step:
+   - **Fail-fast default (`FINAL_EXIT_CODE=""`)** for standard steps so uncaught `set -eo pipefail` failures propagate via `exit "${FINAL_EXIT_CODE:-$script_exit_code}"`, setting `FINAL_EXIT_CODE=0` only at clean completion (`FINAL_EXIT_CODE=1` on handled errors).
+   - **Fail-safe reporting mode (`FINAL_EXIT_CODE=0`)** strictly for the two non-fatal reporting steps (`fbc/fbc-post-release.yaml` `finally.slack-webhook-notification` and `datadog/send-datadog-notification.yaml`).
+
+```bash
+SCRIPT_START=$(date +%s)
+STEP_DEADLINE=$(( SCRIPT_START + ${STEP_BUDGET_SECS:-510} ))
+declare -a ACTION_LOG=() WARN_LOG=() ERROR_LOG=()
+FINAL_EXIT_CODE=""
+```
+
+2. **Parameter & Secret Binding via `env:` (`VMER-1060`, `CR-H2`)** -- Bind Tekton parameters and context values via step `env:` blocks (`DEBUG: "$(params.debug)"`), place all `optional: true` `secretKeyRef` entries strictly **after** all `value:` entries so kubelet `$(VAR)` expansion evaluates only declared parameters, and enable xtrace with `if [[ "${DEBUG:-false}" == "true" ]]; then set -x; fi`.
+
+3. **`exec_action()` & `run_capture()` wrappers** -- Wrap side-effecting commands in `exec_action` (single-quoted `$cmd` with exported variables, zero credentials in `CMD: $cmd`) and structured JSON/YAML queries in `run_capture` (`timeout bash -c` isolating stdout/stderr and routing failure diagnostics via `record_warn`). Bound bare in-cluster `kubectl` calls via outer OS `timeout` or `run_capture` `timeout_secs` (`15`-`30`s) and NEVER pass `--request-timeout` without `--server` (`kubectl v1.27.2` in `release-service-utils` hits `kubernetes/kubernetes#118361` and bypasses `InClusterConfig`, falling back to `http://localhost:8080`). Integer `timeout_secs` arguments clamp to `STEP_DEADLINE`.
+
+4. **Non-masking `execution_summary()` & `on_err()` traps** -- Capture `local script_exit_code=$?` (and `local rc=$?` in `on_err`) on line 1 **before** `{ set +x; } 2>/dev/null`, print the Unicode `EXECUTION SUMMARY` box, and end stdout with the error-first pure-ASCII `=== WARNINGS (count=N) ===` / `=== ERRORS (exit=N) ===` tail (`err_block` `<=380`B + `warn_budget=$(( 580 - ${#err_block} ))`, filtered via `LC_ALL=C tr -cd '\11\12\40-\176'`, `<600`B inside Datadog's `1500`B tail window).
+
+5. **Fail-fast business logic** -- Keep `set -eo pipefail` (without `set -E`) after traps, and chain `|| return 1` on every command inside multi-statement helpers called via `if ! helper_fn`.
+
+### Timeout Guidelines
+
+| Command Type | Recommended Timeout |
+|-------------|---------------------|
+| kubectl/oc API calls | 15s-30s via outer OS `timeout` / `run_capture` (never `--request-timeout` on bare in-cluster `kubectl`) |
+| git clone | 120s |
+| git fetch/push | 45s-60s |
+| helm pull/push | 120s |
+| helm lint/package | 30s |
+| Registry login / validation | 30s |
+
+### Git Sync & Credential Patterns
+
+- **Git HTTPS Auth**: Create an ephemeral mode-`700` `GIT_ASKPASS` script under `_xt` xtrace suppression (`export GIT_ASKPASS GIT_TERMINAL_PROMPT=0`) and clone `https://x-access-token@github.com/<org>/<repo>.git` with repo-local `git config user.*`.
+- **Idempotent Retry Loop**: On push contention, sleep with jitter (`$(( RANDOM % 5 + 2 ))`), run `git fetch origin main && git reset --hard origin/main`, regenerate payload deterministically, check `git diff --cached --quiet` for clean no-op reruns, and retry up to 5 attempts while `STEP_DEADLINE` headroom `>= 15s`.
+- **Registry Auth (Quay OCI)**: Mount `.dockerconfigjson` via `volumeMounts`, extract credentials via `jq`, and run `helm registry login` inline under xtrace suppression.
+- **Image Pinning**: Pin every step container image by immutable `@sha256:` digest.
+
+### Cross-Step Data Sharing & Physical Limits
+
+- **Tekton Results (`/tekton/results/`) & `4096B` Termination Message**: Initialize all declared results upfront before any error exit; Kubernetes caps each step container's `/dev/termination-log` at `4096` bytes across emitted results (`<200` chars for `error-summary`).
+- **Step Script Packing (`place-scripts` & `MAX_ARG_STRLEN`)**: Tekton's `place-scripts` init container base64-encodes inline `script:` blocks into shell `argv` subject to Linux `MAX_ARG_STRLEN` (`128` KiB / `131072`B); keep combined task raw step scripts `< 65536`B.
+
+## File Structure
+
+```
+tekton-tasks/
+├── Docs/               # Architecture & pre-refactor inventories
+├── pipelines/          # Bundle release pipelines (*.yaml)
+├── fbc/                # FBC post-release pipeline (*.yaml)
+├── datadog/            # Shared Datadog notification task (*.yaml)
+├── tests/              # Offline 4-layer ATDD test suites (*.sh, lib/*)
+├── AGENTS.md           # Repository architecture & operational runbook
+└── README.md
+```
+
+## Testing & Pre-Merge Validation
+
+1. **Offline YAML & `bash -n` gate**: Parse all YAML documents with `yaml.safe_load_all` and run `bash -n` on every extracted `script:` block across `spec.tasks`, `spec.finally`, and `spec.steps`.
+2. **Offline test suite**: Execute `for t in tests/*.sh; do bash -n "$t" && FBC_SKIP_SIBLING_SUITES=1 bash "$t"; done`.
+3. **Cluster pre-merge validation**: Validate in a non-production namespace first when available; on Konflux tenant namespaces where tenant RBAC permits `pipelineruns.tekton.dev create` (`cnv-fbc-tenant`), run server-side webhook validation using a `PipelineRun` wrapping `spec.pipelineSpec` and `spec.taskRunTemplate.serviceAccountName` via `oc create --dry-run=server -n cnv-fbc-tenant -f -`, followed by safe-to-fail feature-branch canary runs.
+
+## Commit Messages
+
+Format: `<type>(<scope>): <description>` with `Generated-by: AI` trailer on AI-authored commits.

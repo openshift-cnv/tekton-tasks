@@ -1,0 +1,272 @@
+---
+description: Reference implementation for the resilient execution layer pattern
+globs: "**/*.yaml"
+alwaysApply: false
+---
+
+# Execution Layer Reference Implementation
+
+## Exit Modes
+
+Every Tekton step uses one of two explicit exit modes:
+
+1. **Fail-fast default (`FINAL_EXIT_CODE=""`)** -- Standard pipeline steps initialize `FINAL_EXIT_CODE=""`, capture `local script_exit_code=$?` on line 1 of `execution_summary()` **before** `{ set +x; } 2>/dev/null`, set `FINAL_EXIT_CODE=1` on explicit errors and `FINAL_EXIT_CODE=0` at clean completion, and exit via `exit "${FINAL_EXIT_CODE:-$script_exit_code}"` so uncaught `set -eo pipefail` failures always propagate.
+2. **Fail-safe reporting mode (`FINAL_EXIT_CODE=0`)** -- Reserved strictly for the two non-fatal observability/reporting steps (`fbc/fbc-post-release.yaml` `finally.slack-webhook-notification` and `datadog/send-datadog-notification.yaml`), paired with structured `WARN_LOG` entries and status results.
+
+## Full Fail-Fast Template
+
+Bind Tekton parameters through container `env:` blocks (`DEBUG: "$(params.debug)"`) and copy this template for pipeline steps:
+
+```bash
+#!/usr/bin/env bash
+
+# ============================================================
+# EXECUTION LAYER - Resilient non-masking wrapper
+# ============================================================
+TEKTON_RESULTS_DIR="${TEKTON_RESULTS_DIR:-/tekton/results}"
+SCRIPT_START=$(date +%s)
+STEP_DEADLINE=$(( SCRIPT_START + ${STEP_BUDGET_SECS:-510} ))
+declare -a ACTION_LOG=()
+declare -a WARN_LOG=()
+declare -a ERROR_LOG=()
+FINAL_EXIT_CODE=""
+
+write_result() {
+  local name="$1" val="${2:-}"
+  mkdir -p "${TEKTON_RESULTS_DIR}"
+  val=$(printf '%s' "${val}" | tr -d ',\r\n')
+  printf '%s' "${val}" > "${TEKTON_RESULTS_DIR}/${name}"
+}
+
+record_warn() {
+  local _xt="false"
+  [[ $- == *x* ]] && _xt="true"
+  { set +x; } 2>/dev/null
+  local msg="$*"
+  if [[ -n "${SECRET_TOKEN:+x}" && -n "${SECRET_TOKEN}" ]]; then
+    msg="${msg//"${SECRET_TOKEN}"/[REDACTED]}"
+  fi
+  msg=$(printf '%s' "${msg}" | tr '\r\n' '  ')
+  echo "WARN: ${msg}"
+  WARN_LOG+=("${msg}")
+  if [[ "${_xt}" == "true" ]]; then
+    set -x
+  fi
+}
+
+record_error() {
+  local _xt="false"
+  [[ $- == *x* ]] && _xt="true"
+  { set +x; } 2>/dev/null
+  local msg="$*"
+  if [[ -n "${SECRET_TOKEN:+x}" && -n "${SECRET_TOKEN}" ]]; then
+    msg="${msg//"${SECRET_TOKEN}"/[REDACTED]}"
+  fi
+  msg=$(printf '%s' "${msg}" | tr '\r\n' '  ' | tr -d ',')
+  msg="${msg:0:190}"
+  echo "ERROR: ${msg}"
+  ERROR_LOG+=("${msg}")
+  if [[ "${#ERROR_LOG[@]}" -eq 1 ]]; then
+    write_result "error-summary" "${msg}"
+  fi
+  FINAL_EXIT_CODE=1
+  if [[ "${_xt}" == "true" ]]; then
+    set -x
+  fi
+}
+
+exec_action() {
+  local action_name="$1"
+  local timeout_secs="${2:-60}"
+  shift 2
+  local cmd="$*"
+  local now remaining effective_timeout
+  now=$(date +%s)
+  remaining=$(( STEP_DEADLINE - now ))
+  if (( remaining < 5 )); then
+    record_error "budget-exhausted:${action_name}"
+    ACTION_LOG+=("TIMEOUT|${action_name}|exit=124|0s")
+    return 124
+  fi
+  effective_timeout=$(( timeout_secs < remaining ? timeout_secs : remaining ))
+
+  local start_ts=${now}
+  echo ""
+  echo "┌─────────────────────────────────────────────────────────────"
+  echo "│ ACTION: ${action_name}"
+  echo "│ CMD: ${cmd}"
+  echo "│ TIMEOUT: ${effective_timeout}s"
+  echo "├─────────────────────────────────────────────────────────────"
+
+  local output="" exit_code=0
+  output=$(timeout "${effective_timeout}" bash -c "${cmd}" 2>&1) || exit_code=$?
+
+  local end_ts duration status
+  end_ts=$(date +%s)
+  duration=$(( end_ts - start_ts ))
+
+  if [[ -n "${output}" ]]; then
+    printf '%s\n' "${output}" | sed 's/^/│ /'
+  fi
+
+  if [[ "${exit_code}" -eq 0 ]]; then
+    status="OK"
+  elif [[ "${exit_code}" -eq 124 ]]; then
+    status="TIMEOUT"
+  else
+    status="FAILED"
+  fi
+
+  echo "├─────────────────────────────────────────────────────────────"
+  echo "│ STATUS: ${status} (exit: ${exit_code}, duration: ${duration}s)"
+  echo "└─────────────────────────────────────────────────────────────"
+
+  ACTION_LOG+=("${status}|${action_name}|exit=${exit_code}|${duration}s")
+  return "${exit_code}"
+}
+
+run_capture() {
+  local action_name="$1"
+  local timeout_secs="$2"
+  local out_var="$3"
+  shift 3
+  local cmd="$*"
+  local now remaining effective_timeout
+  now=$(date +%s)
+  remaining=$(( STEP_DEADLINE - now ))
+  if (( remaining < 5 )); then
+    record_error "budget-exhausted:${action_name}"
+    ACTION_LOG+=("TIMEOUT|${action_name}|exit=124|0s")
+    return 124
+  fi
+  effective_timeout=$(( timeout_secs < remaining ? timeout_secs : remaining ))
+
+  local out_file err_file start_ts end_ts duration exit_code=0 status
+  out_file=$(mktemp)
+  err_file=$(mktemp)
+  start_ts=$(date +%s)
+  timeout "${effective_timeout}" bash -c "${cmd}" >"${out_file}" 2>"${err_file}" || exit_code=$?
+  end_ts=$(date +%s)
+  duration=$(( end_ts - start_ts ))
+  if [[ "${exit_code}" -eq 0 ]]; then
+    status="OK"
+    printf -v "${out_var}" '%s' "$(cat "${out_file}")"
+  else
+    status=$([[ "${exit_code}" -eq 124 ]] && echo "TIMEOUT" || echo "FAILED")
+    if [[ -s "${err_file}" ]]; then
+      local err_diag=""
+      err_diag=$(tr '\r\n' '  ' < "${err_file}")
+      record_warn "${action_name} failed (exit=${exit_code}): ${err_diag:0:180}"
+    fi
+  fi
+  rm -f "${out_file}" "${err_file}"
+  ACTION_LOG+=("${status}|${action_name}|exit=${exit_code}|${duration}s")
+  return "${exit_code}"
+}
+
+on_err() {
+  local rc=$?
+  { set +x; } 2>/dev/null
+  if [[ "${#ERROR_LOG[@]}" -eq 0 ]]; then
+    record_error "Uncaught command failure (exit=${rc})"
+  fi
+  FINAL_EXIT_CODE="${FINAL_EXIT_CODE:-${rc}}"
+}
+
+execution_summary() {
+  local script_exit_code=$?
+  { set +x; } 2>/dev/null
+  local effective_exit="${FINAL_EXIT_CODE:-$script_exit_code}"
+  if [[ "${effective_exit}" -ne 0 ]]; then
+    if [[ "${#ERROR_LOG[@]}" -eq 0 ]]; then
+      ERROR_LOG+=("Uncaught failure (exit=${effective_exit})")
+    fi
+    local cur_err_summary=""
+    if [[ -f "${TEKTON_RESULTS_DIR}/error-summary" ]]; then
+      cur_err_summary=$(cat "${TEKTON_RESULTS_DIR}/error-summary" 2>/dev/null || true)
+    fi
+    if [[ -z "${cur_err_summary}" ]]; then
+      write_result "error-summary" "Uncaught failure (exit=${effective_exit})"
+    fi
+  fi
+
+  local script_end total_duration
+  script_end=$(date +%s)
+  total_duration=$(( script_end - SCRIPT_START ))
+
+  echo ""
+  echo "╔═════════════════════════════════════════════════════════════"
+  echo "║ EXECUTION SUMMARY - <step-name>"
+  echo "║ Total Duration: ${total_duration}s"
+  echo "║ Final Exit Code: ${effective_exit}"
+  echo "╠═════════════════════════════════════════════════════════════"
+
+  local ok_count=0 fail_count=0 timeout_count=0 entry status action details
+  for entry in "${ACTION_LOG[@]}"; do
+    status=$(printf '%s' "${entry}" | cut -d'|' -f1)
+    action=$(printf '%s' "${entry}" | cut -d'|' -f2)
+    details=$(printf '%s' "${entry}" | cut -d'|' -f3-)
+    case "${status}" in
+      OK) ok_count=$((ok_count + 1)); echo "║ ✓ ${action} (${details})" ;;
+      FAILED) fail_count=$((fail_count + 1)); echo "║ ✗ ${action} (${details})" ;;
+      TIMEOUT) timeout_count=$((timeout_count + 1)); echo "║ ⏱ ${action} (${details})" ;;
+    esac
+  done
+
+  echo "╠═════════════════════════════════════════════════════════════"
+  echo "║ OK: ${ok_count} | FAILED: ${fail_count} | TIMEOUT: ${timeout_count}"
+  echo "╚═════════════════════════════════════════════════════════════"
+
+  local err_block="" warn_block=""
+  if [[ "${effective_exit}" -ne 0 || "${#ERROR_LOG[@]}" -gt 0 ]]; then
+    err_block="=== ERRORS (exit=${effective_exit}) ==="$'\n'
+    local idx_e=0 total_e="${#ERROR_LOG[@]}" san_e line_e
+    for (( idx_e = 0; idx_e < total_e; idx_e++ )); do
+      san_e=$(printf '%s' "${ERROR_LOG[$idx_e]}" | LC_ALL=C tr -cd '\11\40-\176')
+      line_e="ERROR: ${san_e:0:180}"$'\n'
+      if (( ${#err_block} + ${#line_e} + 28 > 380 )); then
+        err_block+="... $(( total_e - idx_e )) more errors"$'\n'
+        break
+      fi
+      err_block+="${line_e}"
+    done
+  fi
+  if [[ "${#WARN_LOG[@]}" -gt 0 ]]; then
+    local warn_budget=$(( 580 - ${#err_block} ))
+    warn_block="=== WARNINGS (count=${#WARN_LOG[@]}) ==="$'\n'
+    local idx_w=0 total_w="${#WARN_LOG[@]}" san_w line_w
+    for (( idx_w = 0; idx_w < total_w; idx_w++ )); do
+      san_w=$(printf '%s' "${WARN_LOG[$idx_w]}" | LC_ALL=C tr -cd '\11\40-\176')
+      line_w="WARN: ${san_w:0:140}"$'\n'
+      if (( ${#warn_block} + ${#line_w} + 30 > warn_budget )); then
+        warn_block+="... $(( total_w - idx_w )) more warnings"$'\n'
+        break
+      fi
+      warn_block+="${line_w}"
+    done
+  fi
+  local ascii_tail="${warn_block}${err_block}"
+  if [[ -n "${ascii_tail}" ]]; then
+    printf '%s' "${ascii_tail}" | LC_ALL=C tr -cd '\11\12\40-\176'
+  fi
+
+  exit "${effective_exit}"
+}
+
+trap on_err ERR
+trap execution_summary EXIT
+
+if [[ "${DEBUG:-false}" == "true" ]]; then
+  set -x
+fi
+
+set -eo pipefail
+```
+
+## Critical Safety Contracts
+
+1. **Capture `$?` first in traps**: Both `execution_summary()` (`local script_exit_code=$?`) and `on_err()` (`local rc=$?`) MUST capture `$?` on line 1 before `{ set +x; } 2>/dev/null` so `set` returning `0` preserves uncaught failure codes.
+2. **Credential-free `CMD: $cmd`**: `exec_action` echoes `│ CMD: ${cmd}`. Pass credentials exclusively via exported `GIT_ASKPASS` (`chmod 700`) or environment variables referenced inside single-quoted `$cmd` strings.
+3. **Conditional helper `|| return 1`**: Multi-statement helpers invoked inside `if ! helper_fn; then` run with `set -e` suspended; chain `|| return 1` on `mkdir -p` and every command inside the helper so mid-function failures abort immediately.
+4. **Top-level xtrace suppression & glob-safe redaction**: Around secrets (`${SECRET_VAR:+x}`), save and restore xtrace using `_xt="false"; [[ $- == *x* ]] && _xt="true"; { set +x; } 2>/dev/null` and `if [[ "${_xt}" == "true" ]]; then set -x; fi` (`local _xt` inside functions), and quote `"${SECRET_TOKEN}"` inside `${msg//"${SECRET_TOKEN}"/[REDACTED]}` so glob metacharacters match literally.
+5. **First-error-wins `error-summary` & pure-ASCII `<600`B tail**: Write `error-summary` on the first `record_error` (`[[ "${#ERROR_LOG[@]}" -eq 1 ]]`, with `execution_summary()` writing `"Uncaught failure (exit=${effective_exit})"` when empty), and compute `err_block` (`<=380`B) first followed by `warn_budget=$(( 580 - ${#err_block} ))` filtered through `LC_ALL=C tr -cd '\11\12\40-\176'` at the very end of stdout so Datadog's `tail -c 1500` scraper always captures errors intact.

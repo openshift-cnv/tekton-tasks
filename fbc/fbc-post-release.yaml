@@ -1,0 +1,1272 @@
+# fbc/fbc-post-release.yaml
+# @ai-rules:
+# 1. [Pattern]: Initialize all 9 /tekton/results/* files upfront before any error exit;
+#    execution_summary() and on_err() MUST capture local script_exit_code=$? / local rc=$? on line 1
+#    BEFORE `{ set +x; } 2>/dev/null`; step timeout (10m inside task 30m) ensures Tekton's
+#    entrypoint flushes results to finally.notify-datadog on step timeout while giving 20m Pod Pending margin.
+# 2. [Gotcha]: Multiple `when` entries under the same task are AND-ed; finally.slack-webhook-notification
+#    (timeout: 3m, fail-safe FINAL_EXIT_CODE=0) gates solely on `tasks.status in ["Failed"]` (skipped
+#    natively on dummy-bundle exit 0) and queries OS-`timeout`-wrapped kubectl TaskRun List (.type == "Succeeded")
+#    + K8S_NAME_RE-validated `--` Snapshot/Release hybrid fallback; never pass `--request-timeout` on bare
+#    in-cluster `kubectl` (triggers `kubectl v1.27.2` `kubernetes#118361` `localhost:8080` InClusterConfig bypass).
+# 3. [Constraint]: Kubernetes caps each step container's /dev/termination-log (Tekton results) at 4096B
+#    (error-summary <200 chars), while Tekton place-scripts base64-encodes inline script: blocks into
+#    init-container argv subject to Linux MAX_ARG_STRLEN (128 KiB; combined raw step scripts <65536B);
+#    error-first pure-ASCII === WARNINGS / === ERRORS tail stays <600B inside Datadog's 1500B tail window.
+# 4. [Contract]: Strict all-4 'dummy' skip contract (channel, image, hco-bundle-version, hco-bundle-url
+#    all equal 'dummy'); real bundles require anchored registry/repo@sha256: digest, https:// or schemaless
+#    OCI tag/@sha256: hco-bundle-url, and one of 4 channels (candidate, stable, dev-preview, nightly).
+#    Konflux EC owns commit provenance while allowed_git_repo_re enforces Snapshot git repo URL hygiene;
+#    Attempt-1+ payload lane downgrade guard fails closed unless task-local allow_lane_downgrade="true".
+# 5. [Security]: finally.notify-datadog (onError: continue) is pinned to 919a7bdf747c382ac229df0ea7cf06b0fbb8ec55
+#    (v1.2, VMER-2649, where PARAM_TAGS env: and kctl() _xt xtrace suppression are active; keep 0 debug params).
+#    Bind all Tekton params/context via env: (0 envFrom), place all optional: true secretKeyRef entries strictly
+#    AFTER all value: entries to prevent kubelet $(VAR) secret expansion, and guard secrets with GIT_ASKPASS,
+#    _xt, and quoted "${tok}" redaction (cnv-ci-release-token, slack-cnv-ci-release).
+---
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: fbc-post-release
+spec:
+  description: This tasks gets all the required data of an FBC build and commits it to a payload repository to be used in a GitOps environment.
+  params:
+    - name: snapshot
+      type: string
+    - name: cnv_version
+      type: string
+    - name: releaseplan_id
+      type: string
+    - name: environment
+      type: string
+    - name: release
+      type: string
+      default: ""
+    - name: debug
+      type: string
+      default: "false"
+  tasks:
+    - name: get-info
+      timeout: "30m"
+      params:
+        - name: SNAPSHOT
+          value: "$(params.snapshot)"
+        - name: CNV_VERSION
+          value: "$(params.cnv_version)"
+        - name: RELEASEPLAN_ID
+          value: "$(params.releaseplan_id)"
+        - name: ENVIRONMENT
+          value: "$(params.environment)"
+        - name: RELEASE
+          value: "$(params.release)"
+        - name: DEBUG
+          value: "$(params.debug)"
+      taskSpec:
+        params:
+          - name: SNAPSHOT
+            type: string
+          - name: CNV_VERSION
+            type: string
+          - name: RELEASEPLAN_ID
+            type: string
+          - name: ENVIRONMENT
+            type: string
+          - name: RELEASE
+            type: string
+            default: ""
+          - name: DEBUG
+            type: string
+            default: "false"
+          - name: allowed_git_repo_re
+            type: string
+            default: '^https://github\.com/openshift-cnv/cnv-fbc(\.git)?$'
+          - name: allow_lane_downgrade
+            type: string
+            default: "false"
+            description: Opt-in override ("true") permitting intentional payload lane version rollbacks
+        results:
+          - name: channel
+            description: Release channel (candidate, stable, dev-preview, or nightly)
+          - name: environment
+            description: Release environment (stage or production)
+          - name: hco-bundle-version
+            description: Full bundle version from updated_image.yaml
+          - name: application
+            description: Snapshot application name
+          - name: component
+            description: Snapshot component name
+          - name: release-name
+            description: Release CR name
+          - name: release-failed
+            description: '"release-failed" when ManagedPipelineProcessed != True, else "release-not-failed"; exported to Datadog tags and Slack failure header classification'
+          - name: skip-reason
+            description: Skip reason ("none" or "dummy-bundle")
+          - name: error-summary
+            description: 'Sanitized single-line failure summary (<200 chars) surfaced as Slack *Reason:*; Datadog scrapes the <600B pure-ASCII stdout tail'
+        steps:
+          - name: get-info
+            image: quay.io/konflux-ci/release-service-utils@sha256:d9c43a6cae7e5531652feeddf28f88505492a907e2ec1092a622ad99bde5a415
+            timeout: "10m"
+            env:
+              - name: SNAPSHOT
+                value: "$(params.SNAPSHOT)"
+              - name: CNV_VERSION
+                value: "$(params.CNV_VERSION)"
+              - name: RELEASEPLAN_ID
+                value: "$(params.RELEASEPLAN_ID)"
+              - name: ENVIRONMENT
+                value: "$(params.ENVIRONMENT)"
+              - name: RELEASE
+                value: "$(params.RELEASE)"
+              - name: DEBUG
+                value: "$(params.DEBUG)"
+              - name: ALLOWED_GIT_REPO_RE
+                value: "$(params.allowed_git_repo_re)"
+              - name: ALLOW_LANE_DOWNGRADE
+                value: "$(params.allow_lane_downgrade)"
+              - name: PIPELINERUN_NAME
+                value: "$(context.pipelineRun.name)"
+              - name: github_token
+                valueFrom:
+                  secretKeyRef:
+                    name: cnv-ci-release-token
+                    key: github_token
+                    optional: true
+              - name: github_username
+                valueFrom:
+                  secretKeyRef:
+                    name: cnv-ci-release-token
+                    key: github_username
+                    optional: true
+            script: |
+              #!/usr/bin/env bash
+
+              # ============================================================
+              # EXECUTION LAYER - Fail-fast non-masking wrapper
+              # ============================================================
+              TEKTON_RESULTS_DIR="${TEKTON_RESULTS_DIR:-/tekton/results}"
+              SCRIPT_START=$(date +%s)
+              STEP_DEADLINE=$(( SCRIPT_START + ${GETINFO_STEP_BUDGET_SECS:-510} ))
+              declare -a ACTION_LOG=()
+              declare -a WARN_LOG=()
+              declare -a ERROR_LOG=()
+              FINAL_EXIT_CODE=""
+              ASKPASS_SCRIPT=""
+              gitfbcdir=""
+              gitpayloaddir=""
+
+              write_result() {
+                local name="$1" val="${2:-}"
+                mkdir -p "${TEKTON_RESULTS_DIR}"
+                val=$(printf '%s' "${val}" | tr -d ',\r\n')
+                printf '%s' "${val}" > "${TEKTON_RESULTS_DIR}/${name}"
+              }
+
+              record_warn() {
+                local _xt="false"
+                [[ $- == *x* ]] && _xt="true"
+                { set +x; } 2>/dev/null
+                local msg="$*"
+                if [[ -n "${github_token:+x}" && -n "${github_token}" ]]; then
+                  msg="${msg//"${github_token}"/[REDACTED]}"
+                fi
+                msg=$(printf '%s' "${msg}" | tr '\r\n' '  ')
+                echo "WARN: ${msg}"
+                WARN_LOG+=("${msg}")
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+              }
+
+              record_error() {
+                local _xt="false"
+                [[ $- == *x* ]] && _xt="true"
+                { set +x; } 2>/dev/null
+                local msg="$*"
+                if [[ -n "${github_token:+x}" && -n "${github_token}" ]]; then
+                  msg="${msg//"${github_token}"/[REDACTED]}"
+                fi
+                msg=$(printf '%s' "${msg}" | tr '\r\n' '  ' | tr -d ',')
+                msg="${msg:0:190}"
+                echo "ERROR: ${msg}"
+                ERROR_LOG+=("${msg}")
+                if [[ "${#ERROR_LOG[@]}" -eq 1 ]]; then
+                  write_result "error-summary" "${msg}"
+                fi
+                FINAL_EXIT_CODE=1
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+              }
+
+              exec_action() {
+                local action_name="$1"
+                local timeout_secs="${2:-60}"
+                shift 2
+                local cmd="$*"
+                local now remaining effective_timeout
+                now=$(date +%s)
+                remaining=$(( STEP_DEADLINE - now ))
+                if (( remaining < 5 )); then
+                  record_error "budget-exhausted:${action_name}"
+                  ACTION_LOG+=("TIMEOUT|${action_name}|exit=124|0s")
+                  return 124
+                fi
+                effective_timeout=$(( timeout_secs < remaining ? timeout_secs : remaining ))
+                local start_ts=${now}
+                echo ""
+                echo "┌─────────────────────────────────────────────────────────────"
+                echo "│ ACTION: ${action_name}"
+                echo "│ CMD: ${cmd}"
+                echo "│ TIMEOUT: ${effective_timeout}s"
+                echo "├─────────────────────────────────────────────────────────────"
+                local output="" exit_code=0
+                output=$(timeout "${effective_timeout}" bash -c "${cmd}" 2>&1) || exit_code=$?
+                local end_ts duration status
+                end_ts=$(date +%s)
+                duration=$(( end_ts - start_ts ))
+                if [[ -n "${output}" ]]; then
+                  printf '%s\n' "${output}" | sed 's/^/│ /'
+                fi
+                if [[ "${exit_code}" -eq 0 ]]; then
+                  status="OK"
+                elif [[ "${exit_code}" -eq 124 ]]; then
+                  status="TIMEOUT"
+                else
+                  status="FAILED"
+                fi
+                echo "├─────────────────────────────────────────────────────────────"
+                echo "│ STATUS: ${status} (exit: ${exit_code}, duration: ${duration}s)"
+                echo "└─────────────────────────────────────────────────────────────"
+                ACTION_LOG+=("${status}|${action_name}|exit=${exit_code}|${duration}s")
+                return "${exit_code}"
+              }
+
+              run_capture() {
+                local action_name="$1"
+                local timeout_secs="$2"
+                local out_var="$3"
+                shift 3
+                local cmd="$*"
+                local now remaining effective_timeout
+                now=$(date +%s)
+                remaining=$(( STEP_DEADLINE - now ))
+                if (( remaining < 5 )); then
+                  record_error "budget-exhausted:${action_name}"
+                  ACTION_LOG+=("TIMEOUT|${action_name}|exit=124|0s")
+                  return 124
+                fi
+                effective_timeout=$(( timeout_secs < remaining ? timeout_secs : remaining ))
+                local out_file err_file start_ts end_ts duration exit_code=0 status
+                out_file=$(mktemp)
+                err_file=$(mktemp)
+                start_ts=$(date +%s)
+                timeout "${effective_timeout}" bash -c "${cmd}" >"${out_file}" 2>"${err_file}" || exit_code=$?
+                end_ts=$(date +%s)
+                duration=$(( end_ts - start_ts ))
+                if [[ "${exit_code}" -eq 0 ]]; then
+                  status="OK"
+                  local captured_val=""
+                  captured_val=$(cat "${out_file}")
+                  printf -v "${out_var}" '%s' "${captured_val}"
+                else
+                  if [[ "${exit_code}" -eq 124 ]]; then
+                    status="TIMEOUT"
+                  else
+                    status="FAILED"
+                  fi
+                  if [[ -s "${err_file}" ]]; then
+                    local err_diag=""
+                    err_diag=$(tr '\r\n' '  ' < "${err_file}")
+                    record_warn "${action_name} failed (exit=${exit_code}): ${err_diag:0:180}"
+                  fi
+                fi
+                rm -f "${out_file}" "${err_file}"
+                ACTION_LOG+=("${status}|${action_name}|exit=${exit_code}|${duration}s")
+                return "${exit_code}"
+              }
+
+              on_err() {
+                local rc=$?
+                { set +x; } 2>/dev/null
+                local lineno="${1:-unknown}"
+                if [[ "${#ERROR_LOG[@]}" -eq 0 ]]; then
+                  record_error "Uncaught command failure (exit=${rc} line=${lineno})"
+                fi
+                FINAL_EXIT_CODE="${FINAL_EXIT_CODE:-${rc}}"
+              }
+
+              execution_summary() {
+                local script_exit_code=$?
+                { set +x; } 2>/dev/null
+                local effective_exit="${FINAL_EXIT_CODE:-$script_exit_code}"
+                if [[ "${effective_exit}" -ne 0 ]]; then
+                  if [[ "${#ERROR_LOG[@]}" -eq 0 ]]; then
+                    ERROR_LOG+=("Uncaught failure (exit=${effective_exit})")
+                  fi
+                  local cur_err_summary=""
+                  if [[ -f "${TEKTON_RESULTS_DIR}/error-summary" ]]; then
+                    cur_err_summary=$(cat "${TEKTON_RESULTS_DIR}/error-summary" 2>/dev/null || true)
+                  fi
+                  if [[ -z "${cur_err_summary}" ]]; then
+                    write_result "error-summary" "Uncaught failure (exit=${effective_exit})"
+                  fi
+                fi
+                [[ -n "${ASKPASS_SCRIPT:-}" && -e "${ASKPASS_SCRIPT}" ]] && rm -f "${ASKPASS_SCRIPT}"
+                [[ -n "${gitfbcdir:-}" && -d "${gitfbcdir}" ]] && rm -rf "${gitfbcdir}"
+                [[ -n "${gitpayloaddir:-}" && -d "${gitpayloaddir}" ]] && rm -rf "${gitpayloaddir}"
+
+                local script_end total_duration
+                script_end=$(date +%s)
+                total_duration=$(( script_end - SCRIPT_START ))
+                echo ""
+                echo "╔═════════════════════════════════════════════════════════════"
+                echo "║ EXECUTION SUMMARY - step-get-info"
+                echo "║ Total Duration: ${total_duration}s"
+                echo "║ Final Exit Code: ${effective_exit}"
+                echo "╠═════════════════════════════════════════════════════════════"
+                local ok_count=0 fail_count=0 timeout_count=0 entry status action details
+                for entry in "${ACTION_LOG[@]}"; do
+                  status=$(printf '%s' "${entry}" | cut -d'|' -f1)
+                  action=$(printf '%s' "${entry}" | cut -d'|' -f2)
+                  details=$(printf '%s' "${entry}" | cut -d'|' -f3-)
+                  case "${status}" in
+                    OK) ok_count=$((ok_count + 1)); echo "║ ✓ ${action} (${details})" ;;
+                    FAILED) fail_count=$((fail_count + 1)); echo "║ ✗ ${action} (${details})" ;;
+                    TIMEOUT) timeout_count=$((timeout_count + 1)); echo "║ ⏱ ${action} (${details})" ;;
+                  esac
+                done
+                echo "╠═════════════════════════════════════════════════════════════"
+                echo "║ OK: ${ok_count} | FAILED: ${fail_count} | TIMEOUT: ${timeout_count}"
+                echo "╚═════════════════════════════════════════════════════════════"
+
+                local err_block="" warn_block=""
+                if [[ "${effective_exit}" -ne 0 || "${#ERROR_LOG[@]}" -gt 0 ]]; then
+                  err_block="=== ERRORS (exit=${effective_exit}) ==="$'\n'
+                  local idx_e=0 total_e="${#ERROR_LOG[@]}" san_e line_e
+                  for (( idx_e = 0; idx_e < total_e; idx_e++ )); do
+                    san_e=$(printf '%s' "${ERROR_LOG[$idx_e]}" | LC_ALL=C tr -cd '\11\40-\176')
+                    line_e="ERROR: ${san_e:0:180}"$'\n'
+                    if (( ${#err_block} + ${#line_e} + 28 > 380 )); then
+                      err_block+="... $(( total_e - idx_e )) more errors"$'\n'
+                      break
+                    fi
+                    err_block+="${line_e}"
+                  done
+                fi
+                if [[ "${#WARN_LOG[@]}" -gt 0 ]]; then
+                  local warn_budget=$(( 580 - ${#err_block} ))
+                  warn_block="=== WARNINGS (count=${#WARN_LOG[@]}) ==="$'\n'
+                  local idx_w=0 total_w="${#WARN_LOG[@]}" san_w line_w
+                  for (( idx_w = 0; idx_w < total_w; idx_w++ )); do
+                    san_w=$(printf '%s' "${WARN_LOG[$idx_w]}" | LC_ALL=C tr -cd '\11\40-\176')
+                    line_w="WARN: ${san_w:0:140}"$'\n'
+                    if (( ${#warn_block} + ${#line_w} + 30 > warn_budget )); then
+                      warn_block+="... $(( total_w - idx_w )) more warnings"$'\n'
+                      break
+                    fi
+                    warn_block+="${line_w}"
+                  done
+                fi
+                local ascii_tail="${warn_block}${err_block}"
+                if [[ -n "${ascii_tail}" ]]; then
+                  printf '%s' "${ascii_tail}" | LC_ALL=C tr -cd '\11\12\40-\176'
+                fi
+                exit "${effective_exit}"
+              }
+
+              write_payload_yaml() {
+                local minor_ver="${hco_bundle_version%%-*}"
+                local patch_ver="1"
+                if [[ "${hco_bundle_version}" =~ ^v[0-9]+\.[0-9]+\.([0-9]+) ]]; then
+                  patch_ver="${BASH_REMATCH[1]}"
+                fi
+                local payload_file="${save_folder}/payload.yaml"
+                mkdir -p "${save_folder}" && : > "${payload_file}" || return 1
+                VAL="${index_image}" yq e -i '.index_image = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${snapshot_id}" yq e -i '.snapshot_id = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${from_index}" yq e -i '.from_index = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${fbc_fragment}" yq e -i '.fbc_fragment = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${channel}" yq e -i '.channel = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${image_sha}" yq e -i '.hco_bundle_registry_by_sha = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${hco_bundle_registry_by_tag}" yq e -i '.hco_bundle_registry_by_tag = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${hco_bundle_version}" yq e -i '.hco_bundle_version = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${hco_bundle_url}" yq e -i '.hco_bundle_url = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${minor_ver}" yq e -i '.minorVersion = strenv(VAL)' "${payload_file}" || return 1
+                if [[ "${hco_bundle_version}" =~ (rhel[0-9]+) ]]; then
+                  RHEL_VERSION="${BASH_REMATCH[1]}" yq e -i '.rhelVersion = strenv(RHEL_VERSION)' "${payload_file}" || return 1
+                else
+                  yq e -i '.rhelVersion = null' "${payload_file}" || return 1
+                fi
+                VAL="${payload_version//./-}" yq e -i '.version = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${NEXT_STAGE}" yq e -i '.releasePlan = strenv(VAL)' "${payload_file}" || return 1
+                VAL="${snapshot_id}" yq e -i '.freightName = strenv(VAL)' "${payload_file}" || return 1
+                yq e -i '.freightID = null' "${payload_file}" || return 1
+                yq e -i '.prNumber = null' "${payload_file}" || return 1
+                if (( 10#${patch_ver} == 0 )); then
+                  yq e -i '.firstRelease = true' "${payload_file}" || return 1
+                else
+                  yq e -i '.firstRelease = false' "${payload_file}" || return 1
+                fi
+              }
+
+              is_all_dummy_bundle() {
+                [[ "${channel:-}" == "dummy" && "${image_sha:-}" == "dummy" && "${hco_bundle_version:-}" == "dummy" && "${hco_bundle_url:-}" == "dummy" ]]
+              }
+
+              load_fbc_updated_image() {
+                local mode="${1:-strict}"
+                if [[ "${mode}" == "best-effort" ]]; then
+                  if [[ -z "${git_repo:-}" || ! "${git_repo}" =~ ${GIT_REPO_SCHEME_RE} || \
+                        -z "${ALLOWED_GIT_REPO_RE:-}" || ! "${git_repo}" =~ ${ALLOWED_GIT_REPO_RE} || \
+                        -z "${git_commit:-}" || ! "${git_commit}" =~ ${GIT_SHA_RE} ]]; then
+                    record_warn "Cannot inspect cnv-fbc during managed failure: invalid git_repo or git_commit"
+                    return 1
+                  fi
+                  gitfbcdir=$(mktemp -d) || return 1
+                  export GIT_FBC_DIR="${gitfbcdir}" GIT_FBC_REPO="${git_repo}" GIT_FBC_COMMIT="${git_commit}"
+                  local rem_fetch=$(( STEP_DEADLINE - $(date +%s) ))
+                  local fetch_to=$(( rem_fetch < 60 ? rem_fetch : 60 ))
+                  if (( fetch_to < 3 )) || ! timeout "${fetch_to}" bash -c 'cd "$GIT_FBC_DIR" && git init -q && git remote add origin "$GIT_FBC_REPO" && git fetch origin "$GIT_FBC_COMMIT" --depth 1 && git checkout -q "$GIT_FBC_COMMIT"' >/dev/null 2>&1; then
+                    record_warn "Failed best-effort cnv-fbc fetch (${git_commit:0:8}) during managed failure"
+                    return 1
+                  fi
+                  local updated_img_file="${gitfbcdir}/${cnv_version_raw}/updated_image.yaml"
+                  if [[ ! -f "${updated_img_file}" ]]; then
+                    record_warn "Missing ${cnv_version_raw}/updated_image.yaml during managed failure"
+                    return 1
+                  fi
+                else
+                  if [[ -z "${git_repo:-}" || ! "${git_repo}" =~ ${GIT_REPO_SCHEME_RE} ]]; then
+                    record_error "Invalid Snapshot git_repo URL: ${git_repo_raw:-empty}"
+                    return 1
+                  fi
+                  if [[ -z "${ALLOWED_GIT_REPO_RE:-}" || ! "${git_repo}" =~ ${ALLOWED_GIT_REPO_RE} ]]; then
+                    record_error "Snapshot git_repo not in allowlist: ${git_repo}"
+                    return 1
+                  fi
+                  if [[ -z "${git_commit:-}" || ! "${git_commit}" =~ ${GIT_SHA_RE} ]]; then
+                    record_error "Invalid Snapshot git_commit SHA: ${git_commit:-empty}"
+                    return 1
+                  fi
+                  gitfbcdir=$(mktemp -d) || return 1
+                  export GIT_FBC_DIR="${gitfbcdir}" GIT_FBC_REPO="${git_repo}" GIT_FBC_COMMIT="${git_commit}"
+                  if ! exec_action "Fetch cnv-fbc commit" 120 'cd "$GIT_FBC_DIR" && git init -q && git remote add origin "$GIT_FBC_REPO" && git fetch origin "$GIT_FBC_COMMIT" --depth 1 && git checkout -q "$GIT_FBC_COMMIT"'; then
+                    record_error "Failed to fetch cnv-fbc commit ${git_commit}"
+                    return 1
+                  fi
+                  local updated_img_file="${gitfbcdir}/${cnv_version_raw}/updated_image.yaml"
+                  if [[ ! -f "${updated_img_file}" ]]; then
+                    record_error "Missing ${cnv_version_raw}/updated_image.yaml in cnv-fbc@${git_commit:0:8}"
+                    return 1
+                  fi
+                fi
+                image_sha=$(yq -r '.image // ""' "${updated_img_file}" 2>/dev/null || true)
+                channel=$(yq -r '.channel // ""' "${updated_img_file}" 2>/dev/null || true)
+                hco_bundle_version=$(yq -r '.hco-bundle-version // ""' "${updated_img_file}" 2>/dev/null || true)
+                hco_bundle_url=$(yq -r '.hco-bundle-url // ""' "${updated_img_file}" 2>/dev/null || true)
+                return 0
+              }
+
+              guard_lane_version() {
+                local payload_path="${save_folder}/payload.yaml"
+                if [[ ! -f "${payload_path}" ]]; then
+                  return 0
+                fi
+
+                local remote_bundle_ver=""
+                remote_bundle_ver=$(yq -r '.hco_bundle_version // ""' "${payload_path}" 2>/dev/null || echo "")
+                if [[ -z "${remote_bundle_ver}" || "${remote_bundle_ver}" == "null" || ! "${remote_bundle_ver}" =~ ${BUNDLE_VER_RE} ]]; then
+                  if [[ "${ALLOW_LANE_DOWNGRADE:-false}" == "true" ]]; then
+                    record_warn "ALLOW_LANE_DOWNGRADE=true: overriding unreadable/malformed remote hco_bundle_version '${remote_bundle_ver}' on ${payload_path}"
+                    return 0
+                  fi
+                  record_error "Refusing lane downgrade on ${payload_path}: unreadable or malformed remote hco_bundle_version '${remote_bundle_ver:-empty}'"
+                  return 1
+                fi
+
+                local l_maj=0 l_min=0 l_pat=0 l_shape="" l_rhel=0 l_bld=0
+                if [[ "${hco_bundle_version}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)\.rhel([0-9]+)-([0-9]+)$ ]]; then
+                  l_maj="${BASH_REMATCH[1]}"; l_min="${BASH_REMATCH[2]}"; l_pat="${BASH_REMATCH[3]}"
+                  l_shape="rhel"; l_rhel="${BASH_REMATCH[4]}"; l_bld="${BASH_REMATCH[5]}"
+                elif [[ "${hco_bundle_version}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-rhel([0-9]+)\.([0-9]+)$ ]]; then
+                  l_maj="${BASH_REMATCH[1]}"; l_min="${BASH_REMATCH[2]}"; l_pat="${BASH_REMATCH[3]}"
+                  l_shape="rhel"; l_rhel="${BASH_REMATCH[4]}"; l_bld="${BASH_REMATCH[5]}"
+                elif [[ "${hco_bundle_version}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9]+)$ ]]; then
+                  l_maj="${BASH_REMATCH[1]}"; l_min="${BASH_REMATCH[2]}"; l_pat="${BASH_REMATCH[3]}"
+                  l_shape="legacy"; l_rhel=0; l_bld="${BASH_REMATCH[4]}"
+                else
+                  record_error "Refusing lane downgrade on ${payload_path}: invalid local hco_bundle_version '${hco_bundle_version}'"
+                  return 1
+                fi
+
+                local r_maj=0 r_min=0 r_pat=0 r_shape="" r_rhel=0 r_bld=0
+                if [[ "${remote_bundle_ver}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)\.rhel([0-9]+)-([0-9]+)$ ]]; then
+                  r_maj="${BASH_REMATCH[1]}"; r_min="${BASH_REMATCH[2]}"; r_pat="${BASH_REMATCH[3]}"
+                  r_shape="rhel"; r_rhel="${BASH_REMATCH[4]}"; r_bld="${BASH_REMATCH[5]}"
+                elif [[ "${remote_bundle_ver}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-rhel([0-9]+)\.([0-9]+)$ ]]; then
+                  r_maj="${BASH_REMATCH[1]}"; r_min="${BASH_REMATCH[2]}"; r_pat="${BASH_REMATCH[3]}"
+                  r_shape="rhel"; r_rhel="${BASH_REMATCH[4]}"; r_bld="${BASH_REMATCH[5]}"
+                elif [[ "${remote_bundle_ver}" =~ ^v([0-9]+)\.([0-9]+)\.([0-9]+)-([0-9]+)$ ]]; then
+                  r_maj="${BASH_REMATCH[1]}"; r_min="${BASH_REMATCH[2]}"; r_pat="${BASH_REMATCH[3]}"
+                  r_shape="legacy"; r_rhel=0; r_bld="${BASH_REMATCH[4]}"
+                fi
+
+                local cmp_res="equal"
+                if (( 10#${l_maj} != 10#${r_maj} )); then
+                  (( 10#${l_maj} > 10#${r_maj} )) && cmp_res="higher" || cmp_res="lower"
+                elif (( 10#${l_min} != 10#${r_min} )); then
+                  (( 10#${l_min} > 10#${r_min} )) && cmp_res="higher" || cmp_res="lower"
+                elif (( 10#${l_pat} != 10#${r_pat} )); then
+                  (( 10#${l_pat} > 10#${r_pat} )) && cmp_res="higher" || cmp_res="lower"
+                elif [[ "${l_shape}" != "${r_shape}" ]]; then
+                  cmp_res="incomparable"
+                elif (( 10#${l_rhel} != 10#${r_rhel} )); then
+                  (( 10#${l_rhel} > 10#${r_rhel} )) && cmp_res="higher" || cmp_res="lower"
+                elif (( 10#${l_bld} != 10#${r_bld} )); then
+                  (( 10#${l_bld} > 10#${r_bld} )) && cmp_res="higher" || cmp_res="lower"
+                fi
+
+                case "${cmp_res}" in
+                  equal)
+                    return 0
+                    ;;
+                  higher)
+                    if (( ${attempt:-1} > 1 )) && [[ -n "$(git diff --name-only "${base_sha:-HEAD}" HEAD -- "${payload_path}" 2>/dev/null || true)" ]]; then
+                      record_warn "Advancing lane ${payload_path} over older concurrent build (remote=${remote_bundle_ver}, local=${hco_bundle_version})"
+                    fi
+                    return 0
+                    ;;
+                  lower|incomparable)
+                    if [[ "${ALLOW_LANE_DOWNGRADE:-false}" == "true" ]]; then
+                      record_warn "ALLOW_LANE_DOWNGRADE=true: overriding lane downgrade check on ${payload_path} (remote=${remote_bundle_ver}, local=${hco_bundle_version})"
+                      return 0
+                    fi
+                    record_error "Refusing lane downgrade on ${payload_path}: remote has ${remote_bundle_ver} vs local ${hco_bundle_version}"
+                    return 1
+                    ;;
+                esac
+              }
+
+              trap 'on_err "$LINENO"' ERR
+              trap execution_summary EXIT
+
+              if [[ "${DEBUG:-false}" == "true" ]]; then
+                set -x
+              fi
+
+              set -eo pipefail
+
+              # Upfront 9-result initialization
+              write_result "channel" "unknown"
+              write_result "environment" "unknown"
+              write_result "hco-bundle-version" "unknown"
+              write_result "application" "unknown"
+              write_result "component" "unknown"
+              write_result "release-name" "unknown"
+              write_result "release-failed" "release-not-failed"
+              write_result "skip-reason" "none"
+              write_result "error-summary" ""
+
+              # Validate inputs & environment
+              K8S_NS_NAME_RE='^([a-z0-9]([-a-z0-9]*[a-z0-9])?/)?[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+              K8S_NAME_RE='^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+
+              if [[ -z "${CNV_VERSION:-}" || ! "${CNV_VERSION}" =~ ^v[0-9]+\.[0-9]+$ ]]; then
+                record_error "Invalid CNV_VERSION '${CNV_VERSION:-}' (expected vX.Y)"
+                exit 1
+              fi
+              if [[ -z "${SNAPSHOT:-}" || ! "${SNAPSHOT}" =~ ${K8S_NS_NAME_RE} ]]; then
+                record_error "Invalid SNAPSHOT '${SNAPSHOT:-}'"
+                exit 1
+              fi
+              snapshot_id="${SNAPSHOT##*/}"
+              if [[ ! "${snapshot_id}" =~ ${K8S_NAME_RE} ]]; then
+                record_error "Invalid extracted snapshot_id '${snapshot_id}'"
+                exit 1
+              fi
+              release_id=""
+              if [[ -n "${RELEASE:-}" ]]; then
+                if [[ ! "${RELEASE}" =~ ${K8S_NS_NAME_RE} ]]; then
+                  record_error "Invalid RELEASE '${RELEASE}'"
+                  exit 1
+                fi
+                release_id="${RELEASE##*/}"
+                if [[ ! "${release_id}" =~ ${K8S_NAME_RE} ]]; then
+                  record_error "Invalid extracted release_id '${release_id}'"
+                  exit 1
+                fi
+              fi
+              if [[ -z "${RELEASEPLAN_ID:-}" || ! "${RELEASEPLAN_ID}" =~ ${K8S_NAME_RE} ]]; then
+                record_error "Invalid RELEASEPLAN_ID '${RELEASEPLAN_ID:-}'"
+                exit 1
+              fi
+              if [[ -z "${PIPELINERUN_NAME:-}" || ! "${PIPELINERUN_NAME}" =~ ${K8S_NAME_RE} ]]; then
+                record_error "Invalid PIPELINERUN_NAME '${PIPELINERUN_NAME:-}'"
+                exit 1
+              fi
+              ALLOW_LANE_DOWNGRADE="${ALLOW_LANE_DOWNGRADE:-false}"
+              if [[ "${ALLOW_LANE_DOWNGRADE}" != "true" && "${ALLOW_LANE_DOWNGRADE}" != "false" ]]; then
+                record_error "Invalid ALLOW_LANE_DOWNGRADE '${ALLOW_LANE_DOWNGRADE}' (expected true or false)"
+                exit 1
+              fi
+
+              case "${ENVIRONMENT:-}" in
+                production) NEXT_STAGE="verify-production-release" ;;
+                stage) NEXT_STAGE="stage" ;;
+                *)
+                  record_error "Unknown ENVIRONMENT '${ENVIRONMENT:-}' (expected stage or production)"
+                  exit 1
+                  ;;
+              esac
+              write_result "environment" "${ENVIRONMENT}"
+
+              # Deterministic Release resolution + Snapshot/Release fetch
+              if [[ -z "${release_id}" ]]; then
+                releases_list_json=""
+                if ! run_capture "List Releases" 20 releases_list_json 'kubectl get release -o json'; then
+                  record_error "Failed to list Release CRs for snapshot ${snapshot_id}"
+                  exit 1
+                fi
+                release_id=$(jq -r --arg s "${snapshot_id}" --arg rp "${RELEASEPLAN_ID}" \
+                  '[.items[]? | select(.spec.snapshot == $s and .spec.releasePlan == $rp)] | sort_by(.metadata.creationTimestamp) | last | .metadata.name // empty' \
+                  <<< "${releases_list_json}" 2>/dev/null || true)
+                if [[ -z "${release_id}" || "${release_id}" == "null" || ! "${release_id}" =~ ${K8S_NAME_RE} ]]; then
+                  record_error "No matching Release CR found for snapshot=${snapshot_id} releasePlan=${RELEASEPLAN_ID}"
+                  exit 1
+                fi
+              fi
+
+              export K8S_SNAPSHOT_ID="${snapshot_id}" K8S_RELEASE_ID="${release_id}"
+              snapshot_data=""
+              if ! run_capture "Fetch Snapshot" 20 snapshot_data 'kubectl get snapshot -o json -- "$K8S_SNAPSHOT_ID"'; then
+                record_error "Failed to fetch Snapshot ${snapshot_id}"
+                exit 1
+              fi
+              release_data=""
+              if ! run_capture "Fetch Release" 20 release_data 'kubectl get release -o json -- "$K8S_RELEASE_ID"'; then
+                record_error "Failed to fetch Release ${release_id}"
+                exit 1
+              fi
+
+              rel_spec_snap=$(jq -r '.spec.snapshot // ""' <<< "${release_data}" 2>/dev/null || true)
+              rel_spec_rp=$(jq -r '.spec.releasePlan // ""' <<< "${release_data}" 2>/dev/null || true)
+              if [[ "${rel_spec_snap}" != "${snapshot_id}" || "${rel_spec_rp}" != "${RELEASEPLAN_ID}" ]]; then
+                record_error "Release ${release_id} spec mismatch (snapshot=${rel_spec_snap:-empty} vs ${snapshot_id}; releasePlan=${rel_spec_rp:-empty} vs ${RELEASEPLAN_ID})"
+                exit 1
+              fi
+
+              # Write K8S_NAME_RE-validated application, component, and release-name BEFORE ManagedPipelineProcessed gate
+              app_name=$(jq -r '.spec.application // "unknown"' <<< "${snapshot_data}" 2>/dev/null || echo "unknown")
+              comp_name=$(jq -r '.spec.components[0].name // "unknown"' <<< "${snapshot_data}" 2>/dev/null || echo "unknown")
+              [[ -z "${app_name}" || "${app_name}" == "null" || ! "${app_name}" =~ ${K8S_NAME_RE} ]] && app_name="unknown"
+              [[ -z "${comp_name}" || "${comp_name}" == "null" || ! "${comp_name}" =~ ${K8S_NAME_RE} ]] && comp_name="unknown"
+              write_result "application" "${app_name}"
+              write_result "component" "${comp_name}"
+              write_result "release-name" "${release_id}"
+
+              cnv_version_raw="${CNV_VERSION}"
+              from_index="registry-proxy.engineering.redhat.com/rh-osbs/iib-pub-pending:${cnv_version_raw}"
+              fbc_fragment=$(jq -r '.spec.components[0].containerImage // ""' <<< "${snapshot_data}" 2>/dev/null || true)
+              git_commit=$(jq -r '.spec.components[0].source.git.revision // ""' <<< "${snapshot_data}" 2>/dev/null || true)
+              git_repo_raw=$(jq -r '.spec.components[0].source.git.url // ""' <<< "${snapshot_data}" 2>/dev/null || true)
+              git_repo=""
+              if [[ -n "${git_repo_raw}" && "${git_repo_raw}" != "null" ]]; then
+                git_repo="${git_repo_raw%.git}.git"
+              fi
+
+              GIT_REPO_SCHEME_RE='^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$'
+              GIT_SHA_RE='^[0-9a-f]{40}$'
+              BUNDLE_VER_RE='^v[0-9]+\.[0-9]+\.[0-9]+(\.rhel[0-9]+-[0-9]+|-rhel[0-9]+\.[0-9]+|-[0-9]+)$'
+              CHANNEL_RE='^(candidate|stable|dev-preview|nightly)$'
+              IMAGE_SHA_RE='^[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+@sha256:[0-9a-f]{64}$'
+              BUNDLE_URL_RE='^(https://[^[:space:]]+|[a-z0-9.-]+(:[0-9]+)?(/[a-z0-9._-]+)+(:[A-Za-z0-9._-]+|@sha256:[0-9a-f]{64}))$'
+
+              released_status=$(jq -r '(.status.conditions // [])[] | select(.type == "ManagedPipelineProcessed") | .status' <<< "${release_data}" 2>/dev/null | head -n 1 || true)
+
+              # ManagedPipelineProcessed != True -> error-first closure + best-effort metadata
+              if [[ "${released_status}" != "True" ]]; then
+                write_result "release-failed" "release-failed"
+                managed_err=$(jq -r '
+                  if ((.status.managedPipelineAttempts // []) | length) > 0 then
+                    (.status.managedPipelineAttempts[-1]) as $a |
+                    "Managed release failed: " + ($a.failureReason // "UnknownReason")
+                    + (if ($a.lastTask // "") != "" then " in " + $a.lastTask else "" end)
+                    + (if ($a.lastStep // "") != "" then "/" + $a.lastStep else "" end)
+                    + (if ($a.pipelineRun // "") != "" then " (" + $a.pipelineRun + ")" else "" end)
+                  else
+                    ((.status.conditions // []) | map(select(.type == "ManagedPipelineProcessed")) | first) as $c |
+                    "Managed release failed: " + (($c.reason // "Unknown") + ": " + ($c.message // "ManagedPipelineProcessed != True"))
+                  end
+                ' <<< "${release_data}" 2>/dev/null || echo "Managed release failed (ManagedPipelineProcessed=${released_status:-missing})")
+                record_error "${managed_err}"
+
+                if load_fbc_updated_image "best-effort"; then
+                  if is_all_dummy_bundle; then
+                    record_warn "Managed release failed on catalog-only dummy rebuild"
+                  elif [[ "${channel}" =~ ${CHANNEL_RE} && "${hco_bundle_version}" =~ ${BUNDLE_VER_RE} && "${hco_bundle_version}" =~ ^(v[0-9]+\.[0-9]+)\. ]]; then
+                    write_result "channel" "${channel}"
+                    write_result "hco-bundle-version" "${hco_bundle_version}"
+                  else
+                    record_warn "Invalid channel or hco-bundle-version in updated_image.yaml during managed failure"
+                  fi
+                fi
+                exit 1
+              fi
+
+              # ManagedPipelineProcessed == True
+              index_image=$(jq -r --arg ver "${cnv_version_raw}" \
+                '[(.status.artifacts? | objects | .index_image? | objects | .[$ver]? | objects | .index_image?), (.status.artifacts? | objects | .index_image? | objects | .index_image?), (.status.artifacts? | objects | .components? | arrays | .[0]? | objects | .index_image?)] | map(select(type == "string" and length > 0)) | first // ""' \
+                <<< "${release_data}" 2>/dev/null) || index_image=""
+
+              if ! load_fbc_updated_image "strict"; then
+                exit 1
+              fi
+
+              # Strict all-4 'dummy' catalog-only skip (evaluated BEFORE index_image & github_token gates)
+              if is_all_dummy_bundle; then
+                echo ""
+                echo "╔═════════════════════════════════════════════════════════════"
+                echo "║ WARN: Catalog-only rebuild detected"
+                echo "║ All 4 updated_image.yaml fields are 'dummy' -- skipping"
+                echo "╚═════════════════════════════════════════════════════════════"
+                record_warn "Catalog-only rebuild detected (all 4 updated_image.yaml fields are 'dummy') -- skipping payload push"
+                write_result "skip-reason" "dummy-bundle"
+                FINAL_EXIT_CODE=0
+                exit 0
+              fi
+
+              # Strict metadata validation for real bundle releases
+              if [[ "${channel}" == "dummy" || "${image_sha}" == "dummy" || "${hco_bundle_version}" == "dummy" || "${hco_bundle_url}" == "dummy" ]]; then
+                record_error "Partial dummy values in ${cnv_version_raw}/updated_image.yaml are invalid"
+                exit 1
+              fi
+              if [[ -z "${channel}" || "${channel}" == "null" || -z "${image_sha}" || "${image_sha}" == "null" || \
+                    -z "${hco_bundle_version}" || "${hco_bundle_version}" == "null" || -z "${hco_bundle_url}" || "${hco_bundle_url}" == "null" ]]; then
+                record_error "Empty or null field in ${cnv_version_raw}/updated_image.yaml"
+                exit 1
+              fi
+              if [[ ! "${channel}" =~ ${CHANNEL_RE} ]]; then
+                record_error "Unsupported channel '${channel}' in ${cnv_version_raw}/updated_image.yaml"
+                exit 1
+              fi
+              if [[ "${image_sha}" == *$'\n'* || ! "${image_sha}" =~ ${IMAGE_SHA_RE} ]]; then
+                record_error "Bundle image_sha lacks anchored registry/repo@sha256: digest in ${cnv_version_raw}/updated_image.yaml"
+                exit 1
+              fi
+              if [[ "${hco_bundle_url}" == *$'\n'* || ! "${hco_bundle_url}" =~ ${BUNDLE_URL_RE} ]]; then
+                record_error "Invalid hco-bundle-url in ${cnv_version_raw}/updated_image.yaml (expected https:// URL or OCI ref)"
+                exit 1
+              fi
+              if [[ ! "${hco_bundle_version}" =~ ${BUNDLE_VER_RE} ]]; then
+                record_error "Malformed hco-bundle-version '${hco_bundle_version}'"
+                exit 1
+              fi
+              if [[ -z "${fbc_fragment}" || "${fbc_fragment}" == "null" || "${fbc_fragment}" == *$'\n'* ]]; then
+                record_error "Snapshot fbc_fragment containerImage is empty or invalid"
+                exit 1
+              fi
+
+              write_result "channel" "${channel}"
+              write_result "hco-bundle-version" "${hco_bundle_version}"
+
+              # Sole strict index_image scalar gate
+              if [[ -z "${index_image}" || "${index_image}" == "null" || "${index_image}" == *$'\n'* ]]; then
+                record_error "Release index_image artifact is missing or non-scalar for ${cnv_version_raw}"
+                exit 1
+              fi
+
+              payload_version="${cnv_version_raw}"
+              if [[ "${hco_bundle_version}" =~ ^(v[0-9]+\.99)\. ]]; then
+                payload_version="${BASH_REMATCH[1]}"
+              fi
+              image_base="${image_sha%%@*}"
+              hco_bundle_registry_by_tag="${image_base}:${hco_bundle_version}"
+              save_folder="${payload_version//./-}/lanes/${channel}/${NEXT_STAGE}"
+
+              # Ephemeral GIT_ASKPASS setup (post-dummy)
+              _xt="false"
+              [[ $- == *x* ]] && _xt="true"
+              { set +x; } 2>/dev/null
+              if [[ -z "${github_token:+x}" || -z "${github_token:-}" ]]; then
+                if [[ "${_xt}" == "true" ]]; then set -x; fi
+                record_error "github_token missing from cnv-ci-release-token"
+                exit 1
+              fi
+              ASKPASS_SCRIPT=$(mktemp)
+              chmod 700 "${ASKPASS_SCRIPT}"
+              cat <<'EOF' > "${ASKPASS_SCRIPT}"
+              #!/usr/bin/env bash
+              printf '%s\n' "${github_token}"
+              EOF
+              export GIT_ASKPASS="${ASKPASS_SCRIPT}"
+              export GIT_TERMINAL_PROMPT=0
+              if [[ "${_xt}" == "true" ]]; then
+                set -x
+              fi
+
+              git_author_name="${github_username:-}"
+              if [[ -z "${git_author_name}" ]]; then
+                git_author_name="fbc-post-release"
+                record_warn "github_username unset; using fallback author fbc-post-release"
+              fi
+
+              gitpayloaddir=$(mktemp -d)
+              export GIT_PAYLOAD_DIR="${gitpayloaddir}"
+              if ! exec_action "Clone cnv-fbc-payloads-new" 120 'cd "$GIT_PAYLOAD_DIR" && git clone https://x-access-token@github.com/openshift-cnv/cnv-fbc-payloads-new.git'; then
+                record_error "Failed to clone cnv-fbc-payloads-new"
+                exit 1
+              fi
+              cd "${gitpayloaddir}/cnv-fbc-payloads-new"
+              git config user.name "${git_author_name}"
+              git config user.email "no-reply@redhat.com"
+              base_sha=$(git rev-parse HEAD)
+
+              MAX_RETRIES=5
+              pushed="false"
+              push_attempts=0
+              for (( attempt = 1; attempt <= MAX_RETRIES; attempt++ )); do
+                rem_push=$(( STEP_DEADLINE - $(date +%s) ))
+                if (( rem_push < 15 )); then
+                  record_error "git push failed after ${push_attempts} attempts (insufficient headroom ${rem_push}s)"
+                  exit 1
+                fi
+                if (( attempt > 1 )); then
+                  sleep $(( RANDOM % 5 + 2 ))
+                  rem_push=$(( STEP_DEADLINE - $(date +%s) ))
+                  if (( rem_push < 15 )); then
+                    record_error "git push failed after ${push_attempts} attempts (insufficient headroom ${rem_push}s)"
+                    exit 1
+                  fi
+                  if ! exec_action "Sync payload main (attempt ${attempt})" 45 'git fetch origin main && git reset --hard origin/main'; then
+                    record_warn "Failed to sync origin/main before push retry ${attempt}; continuing to remaining attempts"
+                    continue
+                  fi
+                fi
+
+                if ! guard_lane_version; then
+                  exit 1
+                fi
+
+                if ! write_payload_yaml; then
+                  record_error "Failed to render ${save_folder}/payload.yaml"
+                  exit 1
+                fi
+
+                git add "${save_folder}/payload.yaml"
+                if git diff --cached --quiet; then
+                  record_warn "Payload already up to date -- skipping git push"
+                  FINAL_EXIT_CODE=0
+                  exit 0
+                fi
+
+                git commit -m "Update payload ${hco_bundle_version}"
+                push_attempts=$(( push_attempts + 1 ))
+                if exec_action "Push payload (attempt ${attempt})" 45 'git push origin main'; then
+                  echo "Push succeeded on attempt ${attempt}"
+                  pushed="true"
+                  break
+                fi
+                record_warn "git push rejected (attempt ${attempt}/${MAX_RETRIES})"
+              done
+
+              if [[ "${pushed}" != "true" ]]; then
+                record_error "git push failed after ${push_attempts} attempts"
+                exit 1
+              fi
+
+              FINAL_EXIT_CODE=0
+              exit 0
+  finally:
+    - name: notify-datadog
+      onError: continue
+      timeout: "5m"
+      params:
+        - name: pipeline-name
+          value: "fbc-post-release"
+        - name: pipeline-status
+          value: $(tasks.status)
+        - name: pipelinerun-name
+          value: $(context.pipelineRun.name)
+        - name: namespace
+          value: $(context.pipelineRun.namespace)
+        - name: tags
+          value: "application:$(tasks.get-info.results.application),component:$(tasks.get-info.results.component),hco_bundle_version:$(tasks.get-info.results.hco-bundle-version),cnv_version:$(params.cnv_version),environment:$(params.environment),channel:$(tasks.get-info.results.channel),release_name:$(tasks.get-info.results.release-name),release_failed:$(tasks.get-info.results.release-failed),skip_reason:$(tasks.get-info.results.skip-reason),snapshot:$(params.snapshot)"
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: "https://github.com/openshift-cnv/tekton-tasks.git"
+          - name: revision
+            value: 919a7bdf747c382ac229df0ea7cf06b0fbb8ec55
+          - name: pathInRepo
+            value: datadog/send-datadog-notification.yaml
+
+    - name: slack-webhook-notification
+      timeout: "3m"
+      when:
+        - input: $(tasks.status)
+          operator: in
+          values: ["Failed"]
+      taskSpec:
+        steps:
+          - name: send-notification
+            image: quay.io/konflux-ci/release-service-utils@sha256:d9c43a6cae7e5531652feeddf28f88505492a907e2ec1092a622ad99bde5a415
+            env:
+              - name: PIPELINE_NAME
+                value: "fbc-post-release"
+              - name: PIPELINERUN_NAME
+                value: "$(context.pipelineRun.name)"
+              - name: PIPELINERUN_NS
+                value: "$(context.pipelineRun.namespace)"
+              - name: CNV_VERSION
+                value: "$(params.cnv_version)"
+              - name: ENVIRONMENT
+                value: "$(params.environment)"
+              - name: SNAPSHOT
+                value: "$(params.snapshot)"
+              - name: RELEASE
+                value: "$(params.release)"
+              - name: RELEASEPLAN_ID
+                value: "$(params.releaseplan_id)"
+              - name: DEBUG
+                value: "$(params.debug)"
+              - name: WEBHOOK_URL
+                valueFrom:
+                  secretKeyRef:
+                    name: slack-cnv-ci-release
+                    key: cnv-ci-release
+                    optional: true
+            script: |
+              #!/usr/bin/env bash
+
+              # ============================================================
+              # EXECUTION LAYER - Fail-safe Slack notifier
+              # ============================================================
+              SCRIPT_START=$(date +%s)
+              declare -a ACTION_LOG=()
+              declare -a WARN_LOG=()
+              declare -a ERROR_LOG=()
+              FINAL_EXIT_CODE=0
+
+              record_warn() {
+                local _xt="false"
+                [[ $- == *x* ]] && _xt="true"
+                { set +x; } 2>/dev/null
+                local msg="$*"
+                if [[ -n "${WEBHOOK_URL:+x}" && -n "${WEBHOOK_URL}" ]]; then
+                  msg="${msg//"${WEBHOOK_URL}"/[REDACTED]}"
+                fi
+                msg=$(printf '%s' "${msg}" | tr '\r\n' '  ')
+                echo "WARN: ${msg}"
+                WARN_LOG+=("${msg}")
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+              }
+
+              escape_mrkdwn() {
+                printf '%s' "${1:-}" | tr '\r\n' '  ' | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+              }
+
+              K8S_NS_NAME_RE='^([a-z0-9]([-a-z0-9]*[a-z0-9])?/)?[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+              K8S_NAME_RE='^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$'
+
+              normalize_k8s_name() {
+                local v="${1:-}"
+                if [[ -z "${v}" || "${v}" == "null" || ! "${v}" =~ ${K8S_NAME_RE} ]]; then
+                  printf 'unknown'
+                else
+                  printf '%s' "${v}"
+                fi
+              }
+
+              execution_summary() {
+                local script_exit_code=$?
+                { set +x; } 2>/dev/null
+                local effective_exit="${FINAL_EXIT_CODE:-$script_exit_code}"
+                local script_end total_duration
+                script_end=$(date +%s)
+                total_duration=$(( script_end - SCRIPT_START ))
+                echo ""
+                echo "╔═════════════════════════════════════════════════════════════"
+                echo "║ EXECUTION SUMMARY - slack-webhook-notification"
+                echo "║ Total Duration: ${total_duration}s"
+                echo "║ Final Exit Code: ${effective_exit}"
+                echo "╠═════════════════════════════════════════════════════════════"
+                local ok_count=0 fail_count=0 timeout_count=0 entry status action details
+                for entry in "${ACTION_LOG[@]}"; do
+                  status=$(printf '%s' "${entry}" | cut -d'|' -f1)
+                  action=$(printf '%s' "${entry}" | cut -d'|' -f2)
+                  details=$(printf '%s' "${entry}" | cut -d'|' -f3-)
+                  case "${status}" in
+                    OK) ok_count=$((ok_count + 1)); echo "║ ✓ ${action} (${details})" ;;
+                    FAILED) fail_count=$((fail_count + 1)); echo "║ ✗ ${action} (${details})" ;;
+                    TIMEOUT) timeout_count=$((timeout_count + 1)); echo "║ ⏱ ${action} (${details})" ;;
+                  esac
+                done
+                echo "╠═════════════════════════════════════════════════════════════"
+                echo "║ OK: ${ok_count} | FAILED: ${fail_count} | TIMEOUT: ${timeout_count}"
+                echo "╚═════════════════════════════════════════════════════════════"
+
+                if [[ "${#WARN_LOG[@]}" -gt 0 ]]; then
+                  local warn_block="=== WARNINGS (count=${#WARN_LOG[@]}) ==="$'\n'
+                  local idx_w=0 total_w="${#WARN_LOG[@]}" san_w line_w
+                  for (( idx_w = 0; idx_w < total_w; idx_w++ )); do
+                    san_w=$(printf '%s' "${WARN_LOG[$idx_w]}" | LC_ALL=C tr -cd '\11\40-\176')
+                    line_w="WARN: ${san_w:0:140}"$'\n'
+                    if (( ${#warn_block} + ${#line_w} + 30 > 580 )); then
+                      warn_block+="... $(( total_w - idx_w )) more warnings"$'\n'
+                      break
+                    fi
+                    warn_block+="${line_w}"
+                  done
+                  printf '%s' "${warn_block}" | LC_ALL=C tr -cd '\11\12\40-\176'
+                fi
+                exit "${effective_exit}"
+              }
+
+              trap execution_summary EXIT
+
+              if [[ "${DEBUG:-false}" == "true" ]]; then
+                set -x
+              fi
+
+              set -uo pipefail
+
+              _xt="false"
+              [[ $- == *x* ]] && _xt="true"
+              { set +x; } 2>/dev/null
+              if [[ -z "${WEBHOOK_URL:+x}" || -z "${WEBHOOK_URL:-}" ]]; then
+                if [[ "${_xt}" == "true" ]]; then set -x; fi
+                record_warn "slack-cnv-ci-release secret not found -- skipping notification"
+                ACTION_LOG+=("OK|Skip missing Slack secret|exit=0|0s")
+                exit 0
+              fi
+              if [[ "${_xt}" == "true" ]]; then
+                set -x
+              fi
+
+              PIPELINERUN_NS="${PIPELINERUN_NS:-unknown}"
+              PIPELINERUN_NAME="${PIPELINERUN_NAME:-unknown}"
+              PIPELINE_NAME="${PIPELINE_NAME:-fbc-post-release}"
+              CNV_VERSION="${CNV_VERSION:-unknown}"
+              ENVIRONMENT="${ENVIRONMENT:-unknown}"
+              SNAPSHOT="${SNAPSHOT:-}"
+              RELEASE="${RELEASE:-}"
+              RELEASEPLAN_ID="${RELEASEPLAN_ID:-}"
+
+              TASKRUN_JSON=""
+              if [[ "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} && -n "${PIPELINERUN_NAME}" ]]; then
+                TASKRUN_JSON=$(timeout 10 kubectl get taskrun -n "${PIPELINERUN_NS}" \
+                  -l "tekton.dev/pipelineRun=${PIPELINERUN_NAME},tekton.dev/pipelineTask=get-info" \
+                  -o json 2>/dev/null) || TASKRUN_JSON=""
+              fi
+
+              tr_result() {
+                local key="$1" default_val="${2:-}"
+                if [[ -z "${TASKRUN_JSON}" ]]; then
+                  printf '%s' "${default_val}"
+                  return 0
+                fi
+                local val=""
+                val=$(jq -r --arg k "${key}" '
+                  ((.items // []) | sort_by(.metadata.creationTimestamp) | last) as $tr |
+                  if $tr == null then ""
+                  else (($tr.status.results // $tr.status.taskResults // []) | map(select(.name == $k)) | first | .value // "")
+                  end
+                ' <<< "${TASKRUN_JSON}" 2>/dev/null || true)
+                if [[ -n "${val}" ]]; then
+                  printf '%s' "${val}"
+                else
+                  printf '%s' "${default_val}"
+                fi
+              }
+
+              APPLICATION=$(normalize_k8s_name "$(tr_result "application" "unknown")")
+              COMPONENT=$(normalize_k8s_name "$(tr_result "component" "unknown")")
+              RELEASE_NAME=$(normalize_k8s_name "$(tr_result "release-name" "unknown")")
+              CHANNEL=$(tr_result "channel" "unknown")
+              BUNDLE_VERSION=$(tr_result "hco-bundle-version" "unknown")
+              RELEASE_FAILED=$(tr_result "release-failed" "release-not-failed")
+              ERROR_SUMMARY=$(tr_result "error-summary" "")
+
+              # Hardened hybrid Snapshot + Release fallback for pre-script / timeout / OOM / RBAC failures
+              if [[ "${APPLICATION}" == "unknown" || -z "${ERROR_SUMMARY}" ]]; then
+                tr_cond_msg=""
+                if [[ -n "${TASKRUN_JSON}" ]]; then
+                  tr_cond_msg=$(jq -r '
+                    ((.items // []) | sort_by(.metadata.creationTimestamp) | last) as $tr |
+                    if $tr == null then ""
+                    else (($tr.status.conditions // []) | map(select(.type == "Succeeded")) | first | .message // "")
+                    end
+                  ' <<< "${TASKRUN_JSON}" 2>/dev/null || true)
+                fi
+
+                snapshot_name=""
+                if [[ -n "${SNAPSHOT}" && "${SNAPSHOT}" =~ ${K8S_NS_NAME_RE} ]]; then
+                  snapshot_name="${SNAPSHOT##*/}"
+                  [[ "${snapshot_name}" =~ ${K8S_NAME_RE} ]] || snapshot_name=""
+                fi
+                release_name_arg=""
+                if [[ -n "${RELEASE}" && "${RELEASE}" =~ ${K8S_NS_NAME_RE} ]]; then
+                  release_name_arg="${RELEASE##*/}"
+                  [[ "${release_name_arg}" =~ ${K8S_NAME_RE} ]] || release_name_arg=""
+                fi
+
+                if [[ -n "${snapshot_name}" && "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} ]]; then
+                  snap_json=$(timeout 10 kubectl get snapshot -n "${PIPELINERUN_NS}" -o json -- "${snapshot_name}" 2>/dev/null) || snap_json=""
+                  if [[ -n "${snap_json}" ]]; then
+                    if [[ "${APPLICATION}" == "unknown" ]]; then
+                      APPLICATION=$(normalize_k8s_name "$(jq -r '.spec.application // "unknown"' <<< "${snap_json}" 2>/dev/null || echo "unknown")")
+                    fi
+                    if [[ "${COMPONENT}" == "unknown" ]]; then
+                      COMPONENT=$(normalize_k8s_name "$(jq -r '.spec.components[0].name // "unknown"' <<< "${snap_json}" 2>/dev/null || echo "unknown")")
+                    fi
+                  fi
+                fi
+
+                rel_json=""
+                if [[ -n "${release_name_arg}" && "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} ]]; then
+                  rel_json=$(timeout 10 kubectl get release -n "${PIPELINERUN_NS}" -o json -- "${release_name_arg}" 2>/dev/null) || rel_json=""
+                elif [[ -n "${snapshot_name}" && -n "${RELEASEPLAN_ID}" && "${RELEASEPLAN_ID}" =~ ${K8S_NAME_RE} && "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} ]]; then
+                  rel_list=$(timeout 10 kubectl get release -n "${PIPELINERUN_NS}" -o json 2>/dev/null) || rel_list=""
+                  if [[ -n "${rel_list}" ]]; then
+                    rel_json=$(jq -c --arg s "${snapshot_name}" --arg rp "${RELEASEPLAN_ID}" \
+                      '[.items[]? | select(.spec.snapshot == $s and .spec.releasePlan == $rp)] | sort_by(.metadata.creationTimestamp) | last // empty' \
+                      <<< "${rel_list}" 2>/dev/null || true)
+                  fi
+                fi
+
+                if [[ -n "${rel_json}" ]]; then
+                  if [[ "${RELEASE_NAME}" == "unknown" ]]; then
+                    RELEASE_NAME=$(normalize_k8s_name "$(jq -r '.metadata.name // "unknown"' <<< "${rel_json}" 2>/dev/null || echo "unknown")")
+                  fi
+                  rel_mp_status=$(jq -r '(.status.conditions // [])[] | select(.type == "ManagedPipelineProcessed") | .status' <<< "${rel_json}" 2>/dev/null | head -n 1 || true)
+                  if [[ -n "${rel_mp_status}" && "${rel_mp_status}" != "True" ]]; then
+                    RELEASE_FAILED="release-failed"
+                    if [[ -z "${ERROR_SUMMARY}" ]]; then
+                      ERROR_SUMMARY=$(jq -r '
+                        if ((.status.managedPipelineAttempts // []) | length) > 0 then
+                          (.status.managedPipelineAttempts[-1]) as $a |
+                          "Managed release failed: " + ($a.failureReason // "UnknownReason")
+                          + (if ($a.lastTask // "") != "" then " in " + $a.lastTask else "" end)
+                          + (if ($a.lastStep // "") != "" then "/" + $a.lastStep else "" end)
+                          + (if ($a.pipelineRun // "") != "" then " (" + $a.pipelineRun + ")" else "" end)
+                        else
+                          ((.status.conditions // []) | map(select(.type == "ManagedPipelineProcessed")) | first | .message // "")
+                        end
+                      ' <<< "${rel_json}" 2>/dev/null || true)
+                    fi
+                  fi
+                fi
+
+                if [[ -z "${ERROR_SUMMARY}" && -n "${tr_cond_msg}" ]]; then
+                  ERROR_SUMMARY="${tr_cond_msg}"
+                fi
+                if [[ -z "${ERROR_SUMMARY}" ]]; then
+                  ERROR_SUMMARY="Reason unavailable (TaskRun results empty or CRs pruned)"
+                fi
+              fi
+
+              ERROR_SUMMARY=$(printf '%s' "${ERROR_SUMMARY}" | tr '\r\n' '  ')
+              ERROR_SUMMARY="${ERROR_SUMMARY:0:185}"
+
+              KONFLUX_UI_BASE="https://konflux-ui.apps.stone-prd-rh01.pg1f.p1.openshiftapps.com"
+              if [[ "${APPLICATION}" != "unknown" && "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} && "${PIPELINERUN_NAME}" =~ ${K8S_NAME_RE} ]]; then
+                KONFLUX_URL="${KONFLUX_UI_BASE}/ns/${PIPELINERUN_NS}/applications/${APPLICATION}/pipelineruns/${PIPELINERUN_NAME}"
+                if [[ "${RELEASE_NAME}" != "unknown" ]]; then
+                  KONFLUX_URL="${KONFLUX_URL}?releaseName=${RELEASE_NAME}"
+                fi
+              elif [[ "${PIPELINERUN_NS}" =~ ${K8S_NAME_RE} ]]; then
+                KONFLUX_URL="${KONFLUX_UI_BASE}/ns/${PIPELINERUN_NS}/pipelineruns"
+              else
+                KONFLUX_URL="${KONFLUX_UI_BASE}"
+              fi
+
+              SAFE_PIPELINE_NAME=$(escape_mrkdwn "${PIPELINE_NAME}")
+              if [[ "${RELEASE_FAILED}" == "release-failed" ]]; then
+                FAILURE_HEADER=":x: *Konflux Managed Release (${SAFE_PIPELINE_NAME})* failed!"
+              else
+                FAILURE_HEADER=":x: *${SAFE_PIPELINE_NAME}* failed!"
+              fi
+
+              SAFE_RUN=$(escape_mrkdwn "${PIPELINERUN_NAME}")
+              SAFE_NS=$(escape_mrkdwn "${PIPELINERUN_NS}")
+              SAFE_VERSION=$(escape_mrkdwn "${CNV_VERSION}")
+              SAFE_ENV=$(escape_mrkdwn "${ENVIRONMENT}")
+              SAFE_SNAP=$(escape_mrkdwn "${SNAPSHOT:-unknown}")
+              SAFE_APP=$(escape_mrkdwn "${APPLICATION}")
+              SAFE_COMP=$(escape_mrkdwn "${COMPONENT}")
+              SAFE_REL=$(escape_mrkdwn "${RELEASE_NAME}")
+              SAFE_BUNDLE=$(escape_mrkdwn "${BUNDLE_VERSION}")
+              SAFE_CHAN=$(escape_mrkdwn "${CHANNEL}")
+              SAFE_REASON=$(escape_mrkdwn "${ERROR_SUMMARY}")
+              SAFE_URL=$(escape_mrkdwn "${KONFLUX_URL}")
+
+              PAYLOAD=$(jq -cn \
+                --arg hdr "${FAILURE_HEADER}" \
+                --arg run "${SAFE_RUN}" \
+                --arg ns "${SAFE_NS}" \
+                --arg version "${SAFE_VERSION}" \
+                --arg env "${SAFE_ENV}" \
+                --arg snap "${SAFE_SNAP}" \
+                --arg app "${SAFE_APP}" \
+                --arg comp "${SAFE_COMP}" \
+                --arg rel "${SAFE_REL}" \
+                --arg bundle "${SAFE_BUNDLE}" \
+                --arg chan "${SAFE_CHAN}" \
+                --arg reason "${SAFE_REASON}" \
+                --arg url "${SAFE_URL}" \
+                '{text: ($hdr + "\n"
+                  + "*Application:* " + $app + "\n"
+                  + "*Component:* " + $comp + "\n"
+                  + "*Release:* " + $rel + "\n"
+                  + "*Bundle:* " + $bundle + "\n"
+                  + "*Channel:* " + $chan + "\n"
+                  + "*Reason:* " + $reason + "\n"
+                  + "*PipelineRun:* " + $run + "\n"
+                  + "*Namespace:* " + $ns + "\n"
+                  + "*CNV Version:* " + $version + "\n"
+                  + "*Environment:* " + $env + "\n"
+                  + "*Snapshot:* " + $snap + "\n"
+                  + "*Konflux UI:* <" + $url + "|View pipeline run>\n"
+                  + "cc <@U07H968M7E2> <@U05105F0P3J> <@U0B2VSFH9GW> <@U0B2T349UN4>")}')
+
+              MAX_RETRIES=3
+              sent="false"
+              for attempt in $(seq 1 "${MAX_RETRIES}"); do
+                _xt="false"
+                [[ $- == *x* ]] && _xt="true"
+                { set +x; } 2>/dev/null
+                err_f=$(mktemp)
+                HTTP_CODE=$(curl -sS --max-time 10 -o /dev/null -w "%{http_code}" -X POST \
+                  -H "Content-Type: application/json" \
+                  -d "${PAYLOAD}" "${WEBHOOK_URL}" 2>"${err_f}") || HTTP_CODE="000"
+                curl_err=$(tr '\r\n' '  ' < "${err_f}" 2>/dev/null || true)
+                rm -f "${err_f}"
+                if [[ -n "${WEBHOOK_URL:+x}" && -n "${WEBHOOK_URL}" ]]; then
+                  curl_err="${curl_err//"${WEBHOOK_URL}"/[REDACTED]}"
+                fi
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+
+                if [[ "${HTTP_CODE}" == "200" ]]; then
+                  ACTION_LOG+=("OK|Send Slack notification|exit=0|0s")
+                  echo "Slack notification sent successfully"
+                  sent="true"
+                  break
+                fi
+
+                record_warn "Slack webhook returned HTTP ${HTTP_CODE} (attempt ${attempt}/${MAX_RETRIES}) ${curl_err}"
+                if [[ "${attempt}" -lt "${MAX_RETRIES}" ]]; then
+                  sleep $(( (1 << attempt) + RANDOM % 3 ))
+                fi
+              done
+
+              if [[ "${sent}" != "true" ]]; then
+                ACTION_LOG+=("FAILED|Send Slack notification|exit=1|0s")
+                record_warn "Slack notification failed after ${MAX_RETRIES} attempts"
+              fi
+              exit 0

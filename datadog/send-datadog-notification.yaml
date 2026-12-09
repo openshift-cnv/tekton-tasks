@@ -183,8 +183,11 @@ spec:
 
         sanitize_fences() { sed -e 's/```/'\'''\'''\''/g' -e 's/%%%/% % %/g'; }
 
+        _JQ_BIN=$(type -P jq 2>/dev/null || true)
         jq() {
-          if command -v timeout >/dev/null 2>&1; then timeout 10 command jq "$@"; else command jq "$@"; fi
+          local _bin="${_JQ_BIN:-$(type -P jq 2>/dev/null || true)}"
+          if [[ -z "${_bin}" ]]; then return 127; fi
+          if command -v timeout >/dev/null 2>&1; then timeout 10 "${_bin}" "$@"; else "${_bin}" "$@"; fi
         }
 
         sanitize_secrets() {

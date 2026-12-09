@@ -1186,4 +1186,37 @@ EOF
     "T-7d malformed pr.json .status.results falls back to params.tags application (not empty)"
   assert_has_tag "application:fallback-tag-app" \
     "T-7d malformed pr.json .status.results emits application:fallback-tag-app tag"
+
+  # T-7d jq() wrapper portability without /usr/bin/command binary (Ubuntu/container portability)
+  local no_cmd_bin="${WORK_ROOT}/no_cmd_bin"
+  local bash_real jq_real timeout_real jq_setup jq_out jq_rc=0
+  mkdir -p "${no_cmd_bin}"
+  bash_real="$(type -P bash)"
+  jq_real="$(type -P jq)"
+  timeout_real="$(type -P timeout)"
+  ln -sf "${jq_real}" "${no_cmd_bin}/jq"
+  ln -sf "${timeout_real}" "${no_cmd_bin}/timeout"
+  jq_setup="${WORK_ROOT}/extracted-jq-setup.sh"
+  grep -E '^[[:space:]]*_JQ_BIN=' "${EXTRACTED_SCRIPT}" > "${jq_setup}" || true
+
+  if jq_out=$(PATH="${no_cmd_bin}" "${bash_real}" -euo pipefail -c '
+    source "$1"
+    source "$2"
+    jq -c -n "{ok:true}"
+  ' _ "${jq_setup}" "${EXTRACTED_FUNCS}" 2>&1); then
+    jq_rc=0
+  else
+    jq_rc=$?
+  fi
+  if [[ "${jq_rc}" -eq 0 && "${jq_out}" == '{"ok":true}' ]]; then
+    pass "T-7d jq() wrapper works without /usr/bin/command binary (Ubuntu/container portability)"
+  else
+    fail "T-7d jq() wrapper works without /usr/bin/command binary (Ubuntu/container portability) (rc=${jq_rc}, out=${jq_out@Q})"
+  fi
+
+  if ! grep -qE 'timeout[[:space:]]+10[[:space:]]+command[[:space:]]' "${EXTRACTED_SCRIPT}"; then
+    pass "T-7d extracted script avoids external timeout invoking shell builtin 'command'"
+  else
+    fail "T-7d extracted script still invokes 'timeout 10 command ...' (fails on Ubuntu/UBI without /usr/bin/command)"
+  fi
 }

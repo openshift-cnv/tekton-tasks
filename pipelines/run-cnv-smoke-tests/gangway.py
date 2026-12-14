@@ -1,4 +1,12 @@
 #!/usr/bin/env python
+"""
+Helpers to interact with OpenShift CI Prow/Gangway.
+
+This module provides a CLI and library interface for:
+- Triggering Prow jobs via Gangway API
+- Waiting for job completion
+- Downloading job artifacts
+"""
 
 from __future__ import annotations
 
@@ -10,17 +18,99 @@ import shutil
 import subprocess
 import sys
 import time
-import yaml  # type: ignore
 from dataclasses import dataclass
+from enum import StrEnum
 from pathlib import Path
-from typing import Any, Mapping, Literal
+from typing import Any, Literal, Mapping, NoReturn, TypedDict
 
 import requests
+import yaml  # type: ignore
 
-PROW_URL = "https://prow.ci.openshift.org"
-PROW_GCS_WEB_URL = "https://gcsweb-ci.apps.ci.l2s4.p1.openshiftapps.com/gcs"
-GANGWAY_API_URL = "https://gangway-ci.apps.ci.l2s4.p1.openshiftapps.com/v1"
-GANGWAY_SECRET_NAME = "OpenShift CI Gangway"
+
+class JobStatus(TypedDict, total=False):
+    """ProwJob status fields."""
+
+    state: str
+    url: str
+    startTime: str
+    completionTime: str
+    pendingTime: str
+
+
+class JobMetadata(TypedDict, total=False):
+    """ProwJob metadata fields."""
+
+    name: str
+    namespace: str
+    uid: str
+
+
+class ProwJob(TypedDict, total=False):
+    """ProwJob structure returned by Prow API."""
+
+    apiVersion: str
+    kind: str
+    metadata: JobMetadata
+    status: JobStatus
+    spec: dict[str, Any]
+
+
+__all__ = [
+    # Exceptions
+    "AppError",
+    # Enums and Types
+    "JobState",
+    "JobStatus",
+    "JobMetadata",
+    "ProwJob",
+    # Job operations
+    "trigger_job",
+    "wait_job_completion",
+    "wait_job_for_state",
+    "process_job_results",
+    # Artifact operations
+    "download_job_artifacts",
+    "download_job_artifacts_patterns",
+    "download_job_artifact_dirs",
+    "fetch_job_artifact",
+    # Job retrieval
+    "get_job_from_id",
+    "get_job_from_url",
+    # Authentication
+    "get_gangway_token",
+]
+
+
+class JobState(StrEnum):
+    """Prow job states."""
+
+    PENDING = "pending"
+    TRIGGERED = "triggered"
+    SUCCESS = "success"
+    FAILURE = "failure"
+    ABORTED = "aborted"
+    ERROR = "error"
+
+
+COMPLETED_STATES: tuple[str, ...] = (
+    JobState.SUCCESS.value,
+    JobState.FAILURE.value,
+    JobState.ABORTED.value,
+    JobState.ERROR.value,
+)
+
+# Default URLs - can be overridden via environment variables for testing
+# or connecting to different OpenShift CI environments
+PROW_URL = os.getenv("PROW_URL", "https://prow.ci.openshift.org")
+PROW_GCS_WEB_URL = os.getenv(
+    "PROW_GCS_WEB_URL",
+    "https://gcsweb-ci.apps.master.ci.devcluster.openshift.com/gcs",
+)
+GANGWAY_API_URL = os.getenv(
+    "GANGWAY_API_URL",
+    "https://gangway-ci.apps.master.ci.devcluster.openshift.com/v1",
+)
+GANGWAY_SECRET_NAME = os.getenv("GANGWAY_SECRET_NAME", "OpenShift CI Gangway")
 _gangway_token_cache: str | None = None
 
 
@@ -42,9 +132,54 @@ def _format_http_error(
 ) -> str:
     bits: list[str] = [f"{action} failed."]
     if status_code is not None:
-        bits.append(f"HTTP {status_code}" + (f" ({reason})" if reason else "") + ".")
+        reason_part = f" ({reason})" if reason else ""
+        bits.append(f"HTTP {status_code}{reason_part}.")
     bits.append(f"URL: <{url}>")
     return " ".join(bits)
+
+
+def _raise_for_http_error(
+    err: requests.exceptions.HTTPError,
+    *,
+    action: str,
+    url: str,
+    hints: dict[int, str] | None = None,
+) -> NoReturn:
+    """
+    Convert an HTTPError to an AppError with consistent formatting.
+
+    Args:
+        err: The HTTPError exception.
+        action: Description of what was being attempted.
+        url: The URL that was accessed.
+        hints: Optional mapping of status codes to additional hint messages.
+    """
+    resp = err.response
+    status = getattr(resp, "status_code", None)
+    reason = getattr(resp, "reason", None)
+
+    base_msg = _format_http_error(
+        action=action, url=url, status_code=status, reason=reason
+    )
+
+    # Check for specific status hints
+    if hints and status in hints:
+        raise AppError(f"{base_msg} {hints[status]}", exit_code=2) from None
+
+    raise AppError(base_msg, exit_code=2) from None
+
+
+def _raise_for_network_error(
+    err: requests.exceptions.RequestException,
+    *,
+    action: str,
+    url: str,
+) -> NoReturn:
+    """Convert a network error to an AppError with consistent formatting."""
+    raise AppError(
+        f"{action} failed due to a network error: {err}. URL: <{url}>",
+        exit_code=2,
+    ) from None
 
 
 def _job_url(job: Mapping[str, Any]) -> str | None:
@@ -331,6 +466,7 @@ def download_job_artifacts(
     outdir: str | Path | None = None,
     session: requests.Session | None = None,
 ) -> list[Path]:
+    """Download specific artifact files from a job by their relative paths."""
     return download_job_artifacts_patterns(
         job, artifact_paths, outdir=outdir, session=session, recursive=False
     )
@@ -343,10 +479,10 @@ def download_job_artifact_dirs(
     outdir: str | Path | None = None,
     session: requests.Session | None = None,
 ) -> None:
+    """Download entire directories of artifacts from a job."""
     download_job_artifacts_patterns(
         job, dir_paths, outdir=outdir, session=session, recursive=True
     )
-    return None
 
 
 def get_truncated_hashed(token: str) -> str:
@@ -410,34 +546,16 @@ def fetch_job_artifact(
         resp = sess.get(artifact_url, timeout=timeout_seconds)
         resp.raise_for_status()
     except requests.exceptions.HTTPError as err:
-        resp = err.response
-        status = getattr(resp, "status_code", None)
-        reason = getattr(resp, "reason", None)
-        if status == 404:
-            raise AppError(
-                _format_http_error(
-                    action="Downloading Prow job artifact",
-                    url=artifact_url,
-                    status_code=status,
-                    reason=reason,
-                )
-                + " The job/artifact may have expired or the path is wrong.",
-                exit_code=2,
-            ) from None
-        raise AppError(
-            _format_http_error(
-                action="Downloading Prow job artifact",
-                url=artifact_url,
-                status_code=status,
-                reason=reason,
-            ),
-            exit_code=2,
-        ) from None
+        _raise_for_http_error(
+            err,
+            action="Downloading Prow job artifact",
+            url=artifact_url,
+            hints={404: "The job/artifact may have expired or the path is wrong."},
+        )
     except requests.exceptions.RequestException as err:
-        raise AppError(
-            f"Downloading Prow job artifact failed due to a network error: {err}. URL: <{artifact_url}>",
-            exit_code=2,
-        ) from None
+        _raise_for_network_error(
+            err, action="Downloading Prow job artifact", url=artifact_url
+        )
 
     if _looks_like_html_response(resp):
         raise AppError(
@@ -485,6 +603,7 @@ def get_job_from_id(
     job_yaml_url = f"{PROW_URL}/prowjob"
 
     sess = session or requests.Session()
+    full_url = f"{job_yaml_url}?prowjob={job_id}"
     try:
         resp = sess.get(
             job_yaml_url, params={"prowjob": job_id}, timeout=timeout_seconds
@@ -492,52 +611,27 @@ def get_job_from_id(
         resp.raise_for_status()
         job_yaml = resp.text
     except requests.exceptions.HTTPError as err:
-        resp = err.response
-        status = getattr(resp, "status_code", None)
-        reason = getattr(resp, "reason", None)
-        url = f"{job_yaml_url}?prowjob={job_id}"
-        if status == 404:
-            raise AppError(
-                _format_http_error(
-                    action=f"Fetching ProwJob <{job_id}>",
-                    url=url,
-                    status_code=status,
-                    reason=reason,
-                )
-                + " The ProwJob ID may be wrong, too old, or already garbage-collected.",
-                exit_code=2,
-            ) from None
-        if status in (401, 403):
-            raise AppError(
-                _format_http_error(
-                    action=f"Fetching ProwJob <{job_id}>",
-                    url=url,
-                    status_code=status,
-                    reason=reason,
-                )
-                + " This looks like an authentication/authorization issue.",
-                exit_code=2,
-            ) from None
-        raise AppError(
-            _format_http_error(
-                action=f"Fetching ProwJob <{job_id}>",
-                url=url,
-                status_code=status,
-                reason=reason,
-            ),
-            exit_code=2,
-        ) from None
+        _raise_for_http_error(
+            err,
+            action=f"Fetching ProwJob <{job_id}>",
+            url=full_url,
+            hints={
+                404: "The ProwJob ID may be wrong, too old, or already garbage-collected.",
+                401: "This looks like an authentication/authorization issue.",
+                403: "This looks like an authentication/authorization issue.",
+            },
+        )
     except requests.exceptions.RequestException as err:
-        raise AppError(
-            f"Fetching ProwJob <{job_id}> failed due to a network error: {err}. URL: <{job_yaml_url}?prowjob={job_id}>",
-            exit_code=2,
-        ) from None
+        _raise_for_network_error(
+            err, action=f"Fetching ProwJob <{job_id}>", url=full_url
+        )
 
     try:
         job = yaml.safe_load(job_yaml)
-    except Exception as err:
+    except yaml.YAMLError as err:
         raise AppError(
-            f"Fetched ProwJob <{job_id}>, but failed to parse YAML: {err}. URL: <{job_yaml_url}?prowjob={job_id}>",
+            f"Fetched ProwJob <{job_id}>, but failed to parse YAML: {err}. "
+            f"URL: <{job_yaml_url}?prowjob={job_id}>",
             exit_code=2,
         ) from None
 
@@ -636,10 +730,10 @@ def wait_job_completion(
     artifacts_dir: str | Path | None = None,
     session: requests.Session | None = None,
 ) -> dict[str, Any]:
-    completed_states = ["success", "failure", "aborted", "error"]
+    """Wait for a Prow job to reach a completed state (success, failure, aborted, error)."""
     return wait_job_for_state(
         job,
-        completed_states,
+        list(COMPLETED_STATES),
         poll_seconds=poll_seconds,
         max_seconds=max_seconds,
         artifacts_dir=artifacts_dir,
@@ -703,34 +797,19 @@ def trigger_job(
         )
         resp.raise_for_status()
     except requests.exceptions.HTTPError as err:
-        resp = err.response
-        status = getattr(resp, "status_code", None)
-        reason = getattr(resp, "reason", None)
-        if status in (401, 403):
-            raise AppError(
-                _format_http_error(
-                    action=f"Triggering Prow job <{job_name}> via Gangway",
-                    url=job_trigger_url,
-                    status_code=status,
-                    reason=reason,
-                )
-                + " Check your Gangway token (GANGWAY_TOKEN) and permissions.",
-                exit_code=2,
-            ) from None
-        raise AppError(
-            _format_http_error(
-                action=f"Triggering Prow job <{job_name}> via Gangway",
-                url=job_trigger_url,
-                status_code=status,
-                reason=reason,
-            ),
-            exit_code=2,
-        ) from None
+        auth_hint = "Check your Gangway token (GANGWAY_TOKEN) and permissions."
+        _raise_for_http_error(
+            err,
+            action=f"Triggering Prow job <{job_name}> via Gangway",
+            url=job_trigger_url,
+            hints={401: auth_hint, 403: auth_hint},
+        )
     except requests.exceptions.RequestException as err:
-        raise AppError(
-            f"Triggering Prow job <{job_name}> via Gangway failed due to a network error: {err}. URL: <{job_trigger_url}>",
-            exit_code=2,
-        ) from None
+        _raise_for_network_error(
+            err,
+            action=f"Triggering Prow job <{job_name}> via Gangway",
+            url=job_trigger_url,
+        )
 
     gangway_info = resp.json()
     job_id = gangway_info.get("id")
@@ -749,10 +828,14 @@ def trigger_job(
 
 
 def _ensure_gsutil_available() -> None:
+    """Verify that gsutil is available in PATH."""
     if shutil.which("gsutil"):
         return
 
-    raise RuntimeError("gsutil is still not available after installation attempt")
+    raise RuntimeError(
+        "gsutil is not available. Please install the Google Cloud SDK: "
+        "https://cloud.google.com/sdk/docs/install"
+    )
 
 
 def process_job_results(
@@ -766,10 +849,11 @@ def process_job_results(
     Returns True for success, False otherwise.
     """
     state = str(job.get("status", {}).get("state", ""))
-    return state == "success"
+    return state == JobState.SUCCESS
 
 
 def _parse_env_kv_pairs(raw_pairs: list[str] | None) -> dict[str, str]:
+    """Parse KEY=VALUE pairs from CLI arguments into a dictionary."""
     if not raw_pairs:
         return {}
 
@@ -916,7 +1000,136 @@ def _parse_args(argv: list[str] | None = None) -> CliArgs:
     )
 
 
+def _download_artifacts_if_requested(
+    args: CliArgs,
+    job: Mapping[str, Any],
+    artifacts_dir: Path,
+    session: requests.Session,
+) -> None:
+    """Download artifacts if requested via CLI flags."""
+    if args.download_artifact:
+        download_job_artifacts(
+            job,
+            args.download_artifact,
+            outdir=artifacts_dir,
+            session=session,
+        )
+    if args.download_artifact_dir:
+        download_job_artifact_dirs(
+            job,
+            args.download_artifact_dir,
+            outdir=artifacts_dir,
+            session=session,
+        )
+
+
+def _handle_show_config(artifacts_dir: Path) -> None:
+    """Display current configuration."""
+    token = os.getenv("GANGWAY_TOKEN")
+    if token:
+        print("GANGWAY_TOKEN (truncated): ", get_truncated_hashed(token))
+    else:
+        print("GANGWAY_TOKEN (truncated): <unset>")
+    print(f"PROW_URL: {PROW_URL}")
+    print(f"PROW_GCS_WEB_URL: {PROW_GCS_WEB_URL}")
+    print(f"GANGWAY_API_URL: {GANGWAY_API_URL}")
+    print(f"GANGWAY_SECRET_NAME: {GANGWAY_SECRET_NAME}")
+    print(f"ARTIFACTS_DIR: {artifacts_dir.as_posix()}")
+
+
+def _handle_trigger(
+    args: CliArgs,
+    session: requests.Session,
+    artifacts_dir: Path,
+) -> int:
+    """Handle --trigger command."""
+    job_name = (args.trigger or "").strip()
+    if not job_name:
+        raise AppError("--trigger job name must not be empty.", exit_code=2)
+
+    custom_envs = _parse_env_kv_pairs(args.env)
+
+    if args.dry_run:
+        env_kv = ", ".join(f"{k}={v}" for k, v in sorted(custom_envs.items()))
+        print(
+            f"[INFO] Dry-run: would trigger Prow Job <{job_name}> "
+            f"via Gangway URL: <{GANGWAY_API_URL}/executions/{job_name}>"
+        )
+        print(f"[INFO] Dry-run: envs=[{env_kv}]")
+        if args.wait:
+            print("[INFO] Dry-run: would wait for job completion.")
+        return 0
+
+    job = trigger_job(job_name, custom_envs=custom_envs, session=session)
+    job_id = str(job.get("metadata", {}).get("name", "")).strip()
+    if not job_id:
+        raise AppError("Triggered job, but did not get a ProwJob ID back.", exit_code=1)
+
+    _print_job_details(job_id=job_id, job=job)
+
+    if not args.wait:
+        if args.write_job_info_file:
+            info = {
+                "prowJobId": job_id,
+                "prowJobUrl": _job_url(job) or "",
+                "prowJobYamlUrl": _prowjob_yaml_url(job_id),
+            }
+            _write_job_info_file(info, Path(args.write_job_info_file))
+        return 0
+
+    final = wait_job_completion(
+        job,
+        session=session,
+        artifacts_dir=artifacts_dir,
+        poll_seconds=args.poll_interval,
+    )
+    _download_artifacts_if_requested(args, final, artifacts_dir, session)
+    return 0 if process_job_results(final, artifacts_dir=artifacts_dir) else 1
+
+
+def _handle_wait_job(
+    args: CliArgs,
+    session: requests.Session,
+    artifacts_dir: Path,
+) -> int:
+    """Handle --wait-job-id command."""
+    job_id_arg = (args.wait_job_id or "").strip()
+    if not job_id_arg:
+        raise AppError("--wait-job-id must not be empty.", exit_code=2)
+
+    if args.dry_run:
+        job = get_job_from_id(job_id_arg, session=session)
+        job_id = str(job.get("metadata", {}).get("name", job_id_arg)).strip()
+        _print_job_details(job_id=job_id or job_id_arg, job=job)
+        return 0
+
+    job = get_job_from_id(job_id_arg, session=session)
+    final = wait_job_completion(
+        job,
+        session=session,
+        artifacts_dir=artifacts_dir,
+        poll_seconds=args.poll_interval,
+    )
+    _download_artifacts_if_requested(args, final, artifacts_dir, session)
+    ok = process_job_results(final, artifacts_dir=artifacts_dir)
+
+    if args.write_job_info_file:
+        info = {
+            "prowJobId": job_id_arg,
+            "prowJobUrl": _job_url(final) or "",
+            "prowJobYamlUrl": _prowjob_yaml_url(job_id_arg),
+            "prowJobState": final.get("status", {}).get("state", ""),
+            "prowJobStartTime": final.get("status", {}).get("startTime", ""),
+            "prowJobCompletionTime": final.get("status", {}).get("completionTime", ""),
+            "prowJobPendingTime": final.get("status", {}).get("pendingTime", ""),
+        }
+        _write_job_info_file(info, Path(args.write_job_info_file))
+
+    return 0 if ok else 1
+
+
 def main() -> None:
+    """CLI entry point."""
     args = _parse_args()
 
     try:
@@ -924,21 +1137,16 @@ def main() -> None:
         if not args.dry_run:
             artifacts_dir.mkdir(parents=True, exist_ok=True)
 
-        if args.show_config or (not args.trigger and not args.wait_job_id):
-            token = os.getenv("GANGWAY_TOKEN")
-            if token:
-                print("GANGWAY_TOKEN (truncated): ", get_truncated_hashed(token))
-            else:
-                print("GANGWAY_TOKEN (truncated): <unset>")
-            print(f"PROW_URL: {PROW_URL}")
-            print(f"PROW_GCS_WEB_URL: {PROW_GCS_WEB_URL}")
-            print(f"GANGWAY_API_URL: {GANGWAY_API_URL}")
-            print(f"GANGWAY_SECRET_NAME: {GANGWAY_SECRET_NAME}")
-            print(f"ARTIFACTS_DIR: {artifacts_dir.as_posix()}")
+        has_trigger = args.trigger is not None
+        has_wait_job = args.wait_job_id is not None
 
-        sess = requests.Session()
+        # Validate flag combinations
+        if has_trigger and has_wait_job:
+            raise AppError(
+                "--trigger and --wait-job-id cannot be used together.", exit_code=2
+            )
 
-        if args.env and not args.trigger:
+        if args.env and not has_trigger:
             raise AppError("-e/--env can only be used with --trigger.", exit_code=2)
 
         if args.dry_run and (args.download_artifact or args.download_artifact_dir):
@@ -947,113 +1155,30 @@ def main() -> None:
                 exit_code=2,
             )
 
-        if args.trigger:
-            if (args.download_artifact or args.download_artifact_dir) and not args.wait:
-                raise AppError(
-                    "Artifact download flags require --wait when used with --trigger.",
-                    exit_code=2,
-                )
-
-            custom_envs = _parse_env_kv_pairs(args.env)
-            if args.dry_run:
-                env_kv = ", ".join(f"{k}={v}" for k, v in sorted(custom_envs.items()))
-                print(
-                    f"[INFO] Dry-run: would trigger Prow Job <{args.trigger}> via Gangway URL: <{GANGWAY_API_URL}/executions/{args.trigger}>"
-                )
-                print(f"[INFO] Dry-run: envs=[{env_kv}]")
-                if args.wait:
-                    print("[INFO] Dry-run: would wait for job completion.")
-                raise SystemExit(0)
-
-            job = trigger_job(args.trigger, custom_envs=custom_envs, session=sess)
-            job_id = str(job.get("metadata", {}).get("name", "")).strip()
-            if not job_id:
-                raise AppError(
-                    "Triggered job, but did not get a ProwJob ID back.",
-                    exit_code=1,
-                )
-            _print_job_details(job_id=job_id, job=job)
-
-            if not args.wait:
-                if args.write_job_info_file:
-                    info = {
-                        "prowJobId": job_id,
-                        "prowJobUrl": _job_url(job) or "",
-                        "prowJobYamlUrl": _prowjob_yaml_url(job_id),
-                    }
-                    _write_job_info_file(info, Path(args.write_job_info_file))
-                raise SystemExit(0)
-
-            final = wait_job_completion(
-                job,
-                session=sess,
-                artifacts_dir=artifacts_dir,
-                poll_seconds=args.poll_interval,
+        if (
+            has_trigger
+            and (args.download_artifact or args.download_artifact_dir)
+            and not args.wait
+        ):
+            raise AppError(
+                "Artifact download flags require --wait when used with --trigger.",
+                exit_code=2,
             )
-            if args.download_artifact:
-                download_job_artifacts(
-                    final,
-                    args.download_artifact,
-                    outdir=artifacts_dir,
-                    session=sess,
-                )
-            if args.download_artifact_dir:
-                download_job_artifact_dirs(
-                    final,
-                    args.download_artifact_dir,
-                    outdir=artifacts_dir,
-                    session=sess,
-                )
-            ok = process_job_results(final, artifacts_dir=artifacts_dir)
-            raise SystemExit(0 if ok else 1)
 
-        if args.wait_job_id:
-            if args.dry_run:
-                job = get_job_from_id(args.wait_job_id, session=sess)
-                job_id = str(
-                    job.get("metadata", {}).get("name", args.wait_job_id)
-                ).strip()
-                _print_job_details(job_id=job_id or args.wait_job_id, job=job)
-                raise SystemExit(0)
+        # Show config if requested or if no action specified
+        if args.show_config or (not has_trigger and not has_wait_job):
+            _handle_show_config(artifacts_dir)
 
-            job = get_job_from_id(args.wait_job_id, session=sess)
-            final = wait_job_completion(
-                job,
-                session=sess,
-                artifacts_dir=artifacts_dir,
-                poll_seconds=args.poll_interval,
-            )
-            if args.download_artifact:
-                download_job_artifacts(
-                    final,
-                    args.download_artifact,
-                    outdir=artifacts_dir,
-                    session=sess,
-                )
-            if args.download_artifact_dir:
-                download_job_artifact_dirs(
-                    final,
-                    args.download_artifact_dir,
-                    outdir=artifacts_dir,
-                    session=sess,
-                )
-            ok = process_job_results(final, artifacts_dir=artifacts_dir)
-            if args.write_job_info_file:
-                info = {
-                    "prowJobId": args.wait_job_id,
-                    "prowJobUrl": _job_url(final) or "",
-                    "prowJobYamlUrl": _prowjob_yaml_url(args.wait_job_id),
-                    "prowJobState": final.get("status", {}).get("state", ""),
-                    "prowJobStartTime": final.get("status", {}).get("startTime", ""),
-                    "prowJobCompletionTime": final.get("status", {}).get(
-                        "completionTime", ""
-                    ),
-                    "prowJobPendingTime": final.get("status", {}).get(
-                        "pendingTime", ""
-                    ),
-                }
-                _write_job_info_file(info, Path(args.write_job_info_file))
-            raise SystemExit(0 if ok else 1)
+        sess = requests.Session()
+
+        # Dispatch to command handlers
+        exit_code: int = 0
+        if has_trigger:
+            exit_code = _handle_trigger(args, sess, artifacts_dir)
+        elif has_wait_job:
+            exit_code = _handle_wait_job(args, sess, artifacts_dir)
+
+        raise SystemExit(exit_code)
 
     except AppError as err:
         out = sys.stderr if getattr(err, "print_to_stderr", True) else sys.stdout

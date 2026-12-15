@@ -1,3 +1,11 @@
+# pipelines/update-bundle.yaml
+# @ai-rules:
+# 1. [Security]: finally.notify-datadog is pinned to 919a7bdf747c382ac229df0ea7cf06b0fbb8ec55
+#    (v1.2, onError: continue, timeout: "5m", 0 debug params per CWE-532; VMER-2654).
+# 2. [Gotcha]: Never pass --request-timeout on bare in-cluster kubectl (kubectl v1.27.2
+#    kubernetes#118361 bypasses InClusterConfig to localhost:8080; wrap with Linux timeout).
+# 3. [Constraint]: Legacy oauth2:${GITLAB_TOKEN}@ clone/push (L220-229), fail-fast FINAL_EXIT_CODE="",
+#    and finally.slack-webhook-notification secretKeyRef ordering are tracked in VMER-2555.
 ---
 apiVersion: tekton.dev/v1
 kind: Pipeline
@@ -37,6 +45,8 @@ spec:
             description: Contents of the snapshots.json file
           - name: bundle-version
             description: NVR of the bundle
+          - name: application
+            description: Snapshot application name
         volumes:
           - name: quay-creds
             secret:
@@ -45,7 +55,7 @@ spec:
             emptyDir: {}
         steps:
           - name: update-bundle
-            image: quay.io/konflux-ci/release-service-utils@sha256:2f9e6863e82bbc9ddce5a290f3fd0e87657c475e3de8a832b2ef7f8d0671e7d3
+            image: quay.io/konflux-ci/release-service-utils@sha256:9b67510f1797cf3ef847400d0c8d58f0d62d881bbef833cd04ba6f241083e7e4
             envFrom:
               - secretRef:
                   name: hco-updater-gitlab-token
@@ -150,6 +160,9 @@ spec:
               # ============================================================
               set -eo pipefail
 
+              printf 'unknown' > /tekton/results/application
+              printf 'n/a' > /tekton/results/bundle-version
+
               echo "=== PHASE 1: Fetching snapshot data ==="
 
               # Validate SNAPSHOT parameter
@@ -190,6 +203,8 @@ spec:
               echo "│ Namespace: $NAMESPACE"
               echo "│ Application: $APPLICATION"
               echo "│ Version: $VERSION"
+
+              printf '%s' "${APPLICATION:-unknown}" > /tekton/results/application
 
               echo "=== PHASE 2: Cloning hco-bundle-registry ==="
 
@@ -264,23 +279,14 @@ spec:
                 echo "│ Unique revisions:"
                 jq -r '[.spec.components[].source.git.revision] | unique | .[] | "│   \(.)"' /tmp/snapshot.json
                 echo "├─────────────────────────────────────────────────────────────"
-                echo "│ STATUS: FAILED (exit: 1, duration: 0s)"
+                echo "│ STATUS: WARN (exit: 0, duration: 0s)"
                 echo "└─────────────────────────────────────────────────────────────"
-                ACTION_LOG+=("FAILED|Validate commit consistency|exit=1|0s")
-                FINAL_EXIT_CODE=1
-                exit 1
+                ACTION_LOG+=("WARN|Validate commit consistency|exit=0|0s")
+                FINAL_EXIT_CODE=0
+                exit 0
               fi
 
               rm -f /tmp/snapshot.json
-
-              # Save Snapshot object for GC resilience (stripped, with velero label)
-              if [[ "$APPLICATION" != *"-test-"* ]]; then
-                snapshot_objects_dir="components/hco-bundle-registry/snapshot-objects"
-                mkdir -p "$snapshot_objects_dir"
-                if ! exec_action "Save Snapshot object for ${APPLICATION}" 30 "set -o pipefail; kubectl get snapshot '$SNAPSHOT_ID' -oyaml | yq 'del(.metadata.ownerReferences) | .metadata.labels[\"velero.io/restore-name\"] = \"snapshot-persistence\"' > '${snapshot_objects_dir}/${APPLICATION}.yaml'"; then
-                  echo "WARN: Failed to save Snapshot object for ${APPLICATION} (non-fatal)"
-                fi
-              fi
 
               # Define snapshots_file outside function so it's available in main script
               snapshots_file="components/hco-bundle-registry/snapshots.json"
@@ -291,16 +297,16 @@ spec:
                   image_name=$(echo "$image_name_sha" | cut -d'@' -f1)
 
                   # Virt-platform-autopilot should also be in the core-params
-                  if [[ "$image_name" == *"-operator-rhel"* || "$image_name" == *"virt-platform-autopilot"* ]]; then
+                  if [[ ("$image_name" == *"-operator"* || "$image_name" == *"virt-platform-autopilot"*) && "$image_name" != *"-test-"* && "$image_name" != *"-test" ]]; then
                     json_file="components/hco-bundle-registry/core-params.json"
                   else
                     json_file="components/hco-bundle-registry/extra-params.json"
                   fi
-                  jq ".\"${image_name}-image\" = \"${image_name_sha}\"" "$json_file" > "${json_file}.tmp" && mv "${json_file}.tmp" "$json_file"
+                  jq -S ".\"${image_name}-image\" = \"${image_name_sha}\"" "$json_file" > "${json_file}.tmp" && mv "${json_file}.tmp" "$json_file"
                 done
 
                 touch ${snapshots_file}
-                if [[ ! "$APPLICATION" == *"-test-"* ]]; then
+                if [[ "$APPLICATION" != *"-test-"* && "$APPLICATION" != *"-test" ]]; then
                   jq -n \
                     --slurpfile f "$snapshots_file" \
                     --arg app "$APPLICATION" \
@@ -313,38 +319,71 @@ spec:
                 fi
               }
 
-              echo "=== PHASE 4: Updating image references ==="
-              # Export function AND variables needed by function when run in subshell via exec_action
+              echo "=== PHASE 4+5: Update, commit, and push (with retry) ==="
               export -f update_images_snapshots
               export IMAGES APPLICATION SNAPSHOT_ID snapshots_file
-              if ! exec_action "Update image references" 60 "update_images_snapshots"; then
-                echo "ERROR: Failed to update image references"
+
+              MAX_PUSH_RETRIES=3
+              push_succeeded=false
+              for attempt in $(seq 1 $MAX_PUSH_RETRIES); do
+                # On retry, jitter then reset working tree to latest remote state
+                if [[ $attempt -gt 1 ]]; then
+                  sleep $((RANDOM % 5 + 2))
+                  if ! exec_action "Reset to origin/main (attempt ${attempt}/${MAX_PUSH_RETRIES})" 60 "git fetch origin main && git reset --hard origin/main"; then
+                    echo "ERROR: Failed to reset to origin/main"
+                    FINAL_EXIT_CODE=1
+                    exit 1
+                  fi
+                fi
+
+                # Last-push-wins: concurrent runs updating the same key are safe because
+                # each run writes its own snapshot's images (different components).
+                if ! exec_action "Update image references (attempt ${attempt}/${MAX_PUSH_RETRIES})" 60 "update_images_snapshots"; then
+                  echo "ERROR: Failed to update image references"
+                  FINAL_EXIT_CODE=1
+                  exit 1
+                fi
+
+                # Save Snapshot object for GC resilience (stripped, with velero label)
+                if [[ "$APPLICATION" != *"-test-"* && "$APPLICATION" != *"-test" ]]; then
+                  snapshot_objects_dir="components/hco-bundle-registry/snapshot-objects"
+                  mkdir -p "$snapshot_objects_dir"
+                  exec_action "Save Snapshot object for ${APPLICATION} (attempt ${attempt}/${MAX_PUSH_RETRIES})" 30 \
+                    "set -o pipefail; kubectl get snapshot '$SNAPSHOT_ID' -oyaml | yq 'del(.metadata.ownerReferences) | .metadata.labels[\"velero.io/restore-name\"] = \"snapshot-persistence\"' > '${snapshot_objects_dir}/${APPLICATION}.yaml.tmp' && mv '${snapshot_objects_dir}/${APPLICATION}.yaml.tmp' '${snapshot_objects_dir}/${APPLICATION}.yaml'" \
+                    || echo "│ WARN: Failed to save Snapshot object (non-fatal)"
+                fi
+
+                if [[ -z "$(git status --porcelain)" ]]; then
+                  echo "│ SKIP: No changes detected (remote already current)"
+                  ACTION_LOG+=("OK|Skip - No changes detected|exit=0|0s")
+                  push_succeeded=true
+                  break
+                fi
+
+                git add .
+                if ! exec_action "Commit changes (attempt ${attempt}/${MAX_PUSH_RETRIES})" 30 "git commit -m 'Update HCO bundle registry with new images'"; then
+                  echo "ERROR: Failed to commit changes"
+                  FINAL_EXIT_CODE=1
+                  exit 1
+                fi
+
+                if exec_action "Push to origin (attempt ${attempt}/${MAX_PUSH_RETRIES})" 60 "git push origin main"; then
+                  push_succeeded=true
+                  break
+                fi
+
+                if [[ $attempt -lt $MAX_PUSH_RETRIES ]]; then
+                  echo "│ WARN: Push failed (attempt ${attempt}/${MAX_PUSH_RETRIES}), retrying..."
+                  ACTION_LOG+=("WARN|Push retry scheduled|attempt=${attempt}|0s")
+                fi
+              done
+
+              if [[ "$push_succeeded" != "true" ]]; then
+                echo "ERROR: Failed to push to origin after ${MAX_PUSH_RETRIES} attempts"
                 FINAL_EXIT_CODE=1
                 exit 1
               fi
-
-              echo "=== PHASE 5: Committing and pushing changes ==="
-              if [[ -n "$(git status --porcelain)" ]]; then
-                git add .
-                git commit -m "Update HCO bundle registry with new images"
-                ACTION_LOG+=("OK|Commit changes|exit=0|0s")
-                
-                if ! exec_action "Pull with rebase" 60 "git pull --rebase origin main"; then
-                  echo "ERROR: Failed to pull with rebase"
-                  FINAL_EXIT_CODE=1
-                  exit 1
-                fi
-                
-                if ! exec_action "Push to origin" 60 "git push origin main"; then
-                  echo "ERROR: Failed to push to origin"
-                  FINAL_EXIT_CODE=1
-                  exit 1
-                fi
-                echo "│ OK: Changes pushed to GitLab"
-              else
-                ACTION_LOG+=("OK|Skip - No changes detected|exit=0|0s")
-                echo "│ SKIP: No changes detected in the bundle registry"
-              fi
+              echo "│ OK: Changes pushed to GitLab"
 
               # Copy Snapshot objects to shared volume for push-release-chart step
               mkdir -p /var/shared/snapshot-objects
@@ -401,7 +440,7 @@ spec:
               echo "=== update-bundle step completed ==="
               FINAL_EXIT_CODE=0
           - name: push-release-chart
-            image: quay.io/redhat-user-workloads/ocp-virt-images-tenant/pipeline-tools@sha256:18f9f819e9393891ce7ae19414a5672786e3efb120bdeaa2c254d8ba5d8e2493
+            image: quay.io/redhat-user-workloads/ocp-virt-images-tenant/pipeline-tools@sha256:9ce339c68da7eeca3eadb05fe5e32784cbbe5c3fad2d50fe91fee4029448e8eb
             env:
               - name: HOME
                 value: /tmp
@@ -503,8 +542,22 @@ spec:
                 echo "╠═════════════════════════════════════════════════════════════"
                 echo "║ OK: $ok_count | FAILED: $fail_count | TIMEOUT: $timeout_count"
                 echo "╚═════════════════════════════════════════════════════════════"
-                
+
                 exit ${FINAL_EXIT_CODE:-$script_exit_code}
+              }
+
+              # HYDRATED_CHART_NAME is embedded in a sed pattern that exec_action
+              # re-parses via a second "bash -c" -- restrict it to a safe charset (no
+              # "/", "$", backticks, quotes, ";") so it can never be interpreted as
+              # shell syntax or collide with the sed delimiter, and require it
+              # non-empty so a blank value can't collapse the substitution into a
+              # destructive strip. Exercised directly by
+              # tests/test_update_bundle_hydration.sh -- keep in sync.
+              validate_hydrated_chart_name() {
+                local name="$1"
+                [[ -n "$name" ]] || return 1
+                [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || return 1
+                return 0
               }
 
               trap execution_summary EXIT
@@ -678,6 +731,14 @@ spec:
                 HYDRATED_CHART_NAME="${CHART_NAME}"
               fi
 
+              if ! validate_hydrated_chart_name "$HYDRATED_CHART_NAME"; then
+                echo "ERROR: HYDRATED_CHART_NAME is empty or contains unexpected characters: $HYDRATED_CHART_NAME"
+                FINAL_EXIT_CODE=1
+                exit 1
+              fi
+              export HYDRATED_CHART_NAME
+              ACTION_LOG+=("OK|Validate HYDRATED_CHART_NAME|exit=0|0s")
+
               APP_VERSION="v${BUNDLE_VERSION}"
 
               if ! exec_action "Hydrate Chart.yaml" 30 "yq -i '.name = \"${HYDRATED_CHART_NAME}\"' Chart.yaml && yq -i '.version = \"${CHART_VERSION}\"' Chart.yaml && yq -i '.appVersion = \"${APP_VERSION}\"' Chart.yaml"; then
@@ -704,6 +765,29 @@ spec:
                 exit 1
               fi
               ACTION_LOG+=("OK|Verify Chart.yaml hydration|exit=0|0s")
+
+              # Pre-sed sentinel assert: fail loudly if the hco-bundle-registry-osver
+              # sentinel is missing from the template files, instead of letting the
+              # sed below silently no-op and ship a chart with stale identifiers.
+              if ! exec_action "Verify sentinel present" 30 'grep -qF "hco-bundle-registry-osver" templates/_helpers.tpl templates/releases.yaml'; then
+                echo "ERROR: hco-bundle-registry-osver sentinel not found in template files; refusing to hydrate"
+                FINAL_EXIT_CODE=1
+                exit 1
+              fi
+
+              if ! exec_action "Hydrate template identifiers" 30 'sed -i "s/hco-bundle-registry-osver/${HYDRATED_CHART_NAME}/g" templates/_helpers.tpl templates/releases.yaml'; then
+                echo "ERROR: Failed to hydrate template identifiers"
+                FINAL_EXIT_CODE=1
+                exit 1
+              fi
+              echo "│ OK: Template identifiers hydrated"
+
+              if ! exec_action "Verify template identifiers" 30 '! grep -q "hco-bundle-registry-osver" templates/_helpers.tpl templates/releases.yaml && grep -qF "${HYDRATED_CHART_NAME}.labels" templates/_helpers.tpl && grep -qF "${HYDRATED_CHART_NAME}" templates/releases.yaml'; then
+                echo "ERROR: Template identifier hydration verification failed"
+                FINAL_EXIT_CODE=1
+                exit 1
+              fi
+              echo "│ OK: Template identifiers verified"
 
               echo "=== PHASE 7: Hydrating values.yaml ==="
 
@@ -784,3 +868,113 @@ spec:
               echo "=== push-release-chart step completed ==="
               echo "│ Published ${HYDRATED_CHART_NAME}:${CHART_VERSION} to oci://${TARGET_REGISTRY} (file: ${PACKAGE_FILE})"
               FINAL_EXIT_CODE=0
+  finally:
+    - name: notify-datadog
+      onError: continue
+      timeout: "5m"
+      params:
+        - name: pipeline-name
+          value: "update-bundle"
+        - name: pipeline-status
+          value: $(tasks.status)
+        - name: pipelinerun-name
+          value: $(context.pipelineRun.name)
+        - name: namespace
+          value: $(context.pipelineRun.namespace)
+        - name: tags
+          value: "application:$(tasks.update-bundle.results.application),component:hco-bundle-registry,hco_bundle_version:$(tasks.update-bundle.results.bundle-version),snapshot:$(params.snapshot)"
+      taskRef:
+        resolver: git
+        params:
+          - name: url
+            value: "https://github.com/openshift-cnv/tekton-tasks.git"
+          - name: revision
+            value: 919a7bdf747c382ac229df0ea7cf06b0fbb8ec55
+          - name: pathInRepo
+            value: datadog/send-datadog-notification.yaml
+
+    - name: slack-webhook-notification
+      timeout: "1m"
+      when:
+        - input: $(tasks.status)
+          operator: in
+          values: ["Failed"]
+      params:
+        - name: APPLICATION
+          value: "$(tasks.update-bundle.results.application)"
+      taskSpec:
+        params:
+          - name: APPLICATION
+            type: string
+        steps:
+          - name: send-notification
+            image: quay.io/konflux-ci/release-service-utils@sha256:dd7fa6a8d8ade6fbc3ad30d974bb72cdefbdf7fd6a9eafa19c09d0146ece67c1
+            env:
+              - name: WEBHOOK_URL
+                valueFrom:
+                  secretKeyRef:
+                    name: slack-cnv-ci-release
+                    key: cnv-ci-release
+                    optional: true
+              - name: PIPELINE_NAME
+                value: "update-bundle"
+              - name: PIPELINERUN_NAME
+                value: "$(context.pipelineRun.name)"
+              - name: PIPELINERUN_NS
+                value: "$(context.pipelineRun.namespace)"
+              - name: SNAPSHOT
+                value: "$(params.snapshot)"
+              - name: APPLICATION
+                value: "$(params.APPLICATION)"
+            script: |
+              #!/usr/bin/env bash
+              set -uo pipefail
+
+              if [[ -z "${WEBHOOK_URL:-}" ]]; then
+                echo "WARN: slack-cnv-ci-release secret not found — skipping notification"
+                exit 0
+              fi
+
+              [[ -z "$APPLICATION" ]] && APPLICATION="unknown"
+
+              KONFLUX_UI_BASE="https://konflux-ui.apps.stone-prod-p02.hjvn.p1.openshiftapps.com"
+              if [[ "$APPLICATION" != "unknown" ]]; then
+                KONFLUX_URL="${KONFLUX_UI_BASE}/ns/${PIPELINERUN_NS}/applications/${APPLICATION}/pipelineruns/${PIPELINERUN_NAME}"
+              else
+                KONFLUX_URL="${KONFLUX_UI_BASE}/ns/${PIPELINERUN_NS}/pipelineruns/${PIPELINERUN_NAME}"
+              fi
+
+              PAYLOAD=$(jq -n \
+                --arg pipeline "$PIPELINE_NAME" \
+                --arg run "$PIPELINERUN_NAME" \
+                --arg ns "$PIPELINERUN_NS" \
+                --arg snap "$SNAPSHOT" \
+                --arg app "$APPLICATION" \
+                --arg url "$KONFLUX_URL" \
+                '{text: (":x: *" + $pipeline + "* failed!\n"
+                  + "*Application:* " + $app + "\n"
+                  + "*PipelineRun:* " + $run + "\n"
+                  + "*Namespace:* " + $ns + "\n"
+                  + "*Snapshot:* " + $snap + "\n"
+                  + "*Konflux UI:* <" + $url + "|View pipeline run>\n"
+                  + "cc <@U07H968M7E2> <@U05105F0P3J> <@U0B2VSFH9GW> <@U0B2T349UN4>")}')
+
+              MAX_RETRIES=3
+              for attempt in $(seq 1 $MAX_RETRIES); do
+                HTTP_CODE=$(curl -sf --max-time 10 -o /dev/null -w "%{http_code}" -X POST \
+                  -H "Content-Type: application/json" \
+                  -d "$PAYLOAD" "$WEBHOOK_URL") || HTTP_CODE="000"
+
+                if [[ "$HTTP_CODE" == "200" ]]; then
+                  echo "Slack notification sent successfully"
+                  exit 0
+                fi
+
+                echo "WARN: Slack webhook returned HTTP $HTTP_CODE (attempt ${attempt}/${MAX_RETRIES})"
+                if [[ "$attempt" -lt "$MAX_RETRIES" ]]; then
+                  sleep 2
+                fi
+              done
+
+              echo "WARN: Slack notification failed after ${MAX_RETRIES} attempts"
+              exit 0

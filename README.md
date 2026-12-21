@@ -25,7 +25,7 @@ done
 ## Pre-Merge Cluster Validation & Rollback
 
 1. **Server-side webhook validation (`stone-prd-rh01`):** Wrap `spec.pipelineSpec` and `spec.taskRunTemplate.serviceAccountName: cnv-fbc-postrelease` in a `PipelineRun` and run `oc create --dry-run=server -n cnv-fbc-tenant -f -`.
-2. **Feature-branch governance & waivers:** Obtain `@alraj-creator` PR review sign-off for `VMER-1981` (`ManagedPipelineProcessed != True` Slack alert reversal of `7a43cb5`). `Canary B` is permanently waived per `J8` deprecation (`VMER-53`/`VMER-1822`), live `konflux-default` pod runs are waived under Kueue saturation, and sibling follow-ups (`pipelines/update-bundle.yaml:220-229`, `pipelines/README.md:60`) are tracked in `VMER-2555` (see `AGENTS.md` §4).
+2. **Feature-branch governance & waivers:** Obtain `@alraj-creator` PR review sign-off for `VMER-1981` (`ManagedPipelineProcessed != True` Slack alert reversal of `7a43cb5`). `Canary B` is permanently waived per `J8` deprecation (`VMER-53`/`VMER-1822`), live `konflux-default` pod runs are waived under Kueue saturation, `pipelines/update-bundle.yaml` credential leaks are fixed under `VMER-3076` (`GIT_ASKPASS`, `0 envFrom`, ordered `secretKeyRef`, Slack `curl -K - -sS`), and execution-layer parity + `pipelines/README.md:60` cleanup are narrowed to `VMER-2555` (PR #2; see `AGENTS.md` §4).
 3. **Post-merge rollback:**
    ```bash
    git fetch origin && git switch -c revert-vmer-2552 origin/fbc-postrelease

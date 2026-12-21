@@ -4,8 +4,8 @@
 #    (v1.2, onError: continue, timeout: "5m", 0 debug params per CWE-532; VMER-2654).
 # 2. [Gotcha]: Never pass --request-timeout on bare in-cluster kubectl (kubectl v1.27.2
 #    kubernetes#118361 bypasses InClusterConfig to localhost:8080; wrap with Linux timeout).
-# 3. [Constraint]: Legacy oauth2:${GITLAB_TOKEN}@ clone/push (L220-229), fail-fast FINAL_EXIT_CODE="",
-#    and finally.slack-webhook-notification secretKeyRef ordering are tracked in VMER-2555.
+# 3. [Security]: VMER-3076 hardened GIT_ASKPASS, 0 envFrom, _xt, secretKeyRef ordering, and Slack curl -K -.
+#    PR #2 (VMER-2555) tracks FINAL_EXIT_CODE="", on_err, run_capture(), bash -c validation, pipelines/README.md:60.
 ---
 apiVersion: tekton.dev/v1
 kind: Pipeline
@@ -56,9 +56,17 @@ spec:
         steps:
           - name: update-bundle
             image: quay.io/konflux-ci/release-service-utils@sha256:9b67510f1797cf3ef847400d0c8d58f0d62d881bbef833cd04ba6f241083e7e4
-            envFrom:
-              - secretRef:
-                  name: hco-updater-gitlab-token
+            env:
+              - name: SNAPSHOT
+                value: "$(params.SNAPSHOT)"
+              - name: DEBUG
+                value: "$(params.DEBUG)"
+              - name: GITLAB_TOKEN
+                valueFrom:
+                  secretKeyRef:
+                    name: hco-updater-gitlab-token
+                    key: GITLAB_TOKEN
+                    optional: true
             volumeMounts:
               - name: shared-data
                 mountPath: /var/shared
@@ -71,13 +79,40 @@ spec:
               SCRIPT_START=$(date +%s)
               declare -a ACTION_LOG=()
               FINAL_EXIT_CODE=0
+              ASKPASS_SCRIPT=""
 
               # Enable debug mode if requested
-              if [[ "$(params.DEBUG)" == "true" ]]; then
+              if [[ "${DEBUG:-false}" == "true" ]]; then
                 set -x
               fi
 
+              redact_secrets() {
+                local _rxt="false"
+                [[ $- == *x* ]] && _rxt="true"
+                { set +x; } 2>/dev/null
+                local _gt_clean="${GITLAB_TOKEN:-}"
+                _gt_clean="${_gt_clean//$'\r'/}"
+                _gt_clean="${_gt_clean//$'\n'/}"
+                local line
+                while IFS= read -r line || [[ -n "$line" ]]; do
+                  if [[ -n "${_gt_clean}" ]]; then
+                    line="${line//"${_gt_clean}"/[REDACTED]}"
+                  fi
+                  if [[ -n "${GITLAB_TOKEN:-}" && "${GITLAB_TOKEN}" != "${_gt_clean}" ]]; then
+                    line="${line//"${GITLAB_TOKEN}"/[REDACTED]}"
+                  fi
+                  printf '%s\n' "$line"
+                done
+                if [[ "${_rxt}" == "true" ]]; then
+                  set -x
+                fi
+                return 0
+              }
+
               exec_action() {
+                local _xt="false"
+                [[ $- == *x* ]] && _xt="true"
+                { set +x; } 2>/dev/null
                 local action_name="$1"
                 local timeout_secs="${2:-60}"
                 shift 2
@@ -87,7 +122,7 @@ spec:
                 echo ""
                 echo "┌─────────────────────────────────────────────────────────────"
                 echo "│ ACTION: $action_name"
-                echo "│ CMD: $cmd"
+                echo "│ CMD: $(printf '%s' "$cmd" | redact_secrets)"
                 echo "│ TIMEOUT: ${timeout_secs}s"
                 echo "├─────────────────────────────────────────────────────────────"
                 
@@ -100,7 +135,7 @@ spec:
                 local duration=$((end_ts - start_ts))
                 
                 if [[ -n "$output" ]]; then
-                  echo "$output" | sed 's/^/│ /'
+                  printf '%s\n' "$output" | redact_secrets | sed 's/^/│ /'
                 fi
                 
                 local status
@@ -117,11 +152,16 @@ spec:
                 echo "└─────────────────────────────────────────────────────────────"
                 
                 ACTION_LOG+=("$status|$action_name|exit=$exit_code|${duration}s")
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
                 return $exit_code
               }
 
               execution_summary() {
                 local script_exit_code=$?
+                { set +x; } 2>/dev/null
+                [[ -n "${ASKPASS_SCRIPT:-}" ]] && rm -f "${ASKPASS_SCRIPT}"
                 local script_end=$(date +%s)
                 local total_duration=$((script_end - SCRIPT_START))
                 
@@ -166,16 +206,16 @@ spec:
               echo "=== PHASE 1: Fetching snapshot data ==="
 
               # Validate SNAPSHOT parameter
-              if [[ -z "$(params.SNAPSHOT)" ]]; then
+              if [[ -z "${SNAPSHOT:-}" ]]; then
                 echo "ERROR: SNAPSHOT parameter is empty"
                 FINAL_EXIT_CODE=1
                 exit 1
               fi
               ACTION_LOG+=("OK|Validate SNAPSHOT parameter|exit=0|0s")
 
-              SNAPSHOT_ID=$(echo "$(params.SNAPSHOT)" | awk -F'/' '{print $2}')
+              SNAPSHOT_ID=$(echo "${SNAPSHOT}" | awk -F'/' '{print $2}')
               if [[ -z "$SNAPSHOT_ID" ]]; then
-                echo "ERROR: Could not extract SNAPSHOT_ID from: $(params.SNAPSHOT)"
+                echo "ERROR: Could not extract SNAPSHOT_ID from: ${SNAPSHOT}"
                 FINAL_EXIT_CODE=1
                 exit 1
               fi
@@ -208,25 +248,63 @@ spec:
 
               echo "=== PHASE 2: Cloning hco-bundle-registry ==="
 
+              if [[ ! "$VERSION" =~ ^v[0-9]+-[0-9]+$ ]]; then
+                echo "ERROR: Invalid VERSION derived from namespace: $VERSION"
+                FINAL_EXIT_CODE=1
+                exit 1
+              fi
+
+              _xt="false"
+              [[ $- == *x* ]] && _xt="true"
+              { set +x; } 2>/dev/null
+              if [[ -n "${GITLAB_TOKEN:-}" ]]; then
+                GITLAB_TOKEN="${GITLAB_TOKEN//$'\r'/}"
+                GITLAB_TOKEN="${GITLAB_TOKEN//$'\n'/}"
+                export GITLAB_TOKEN
+              fi
               # Validate GITLAB_TOKEN
               if [[ -z "${GITLAB_TOKEN:-}" ]]; then
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
                 echo "ERROR: GITLAB_TOKEN environment variable is not set"
                 FINAL_EXIT_CODE=1
                 exit 1
               fi
               ACTION_LOG+=("OK|Validate GITLAB_TOKEN|exit=0|0s")
 
-              REPO_URL="https://gitlab.cee.redhat.com/openshift-virtualization/konflux-builds/${VERSION}/hco-bundle-registry.git"
-              REPO_URL_WITH_AUTH=$(echo "$REPO_URL" | sed "s|https://|https://oauth2:${GITLAB_TOKEN}@|")
+              ASKPASS_SCRIPT=$(umask 077; mktemp) || {
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+                echo "ERROR: Failed to create temporary GIT_ASKPASS script"
+                FINAL_EXIT_CODE=1
+                exit 1
+              }
+              cat <<'EOF' > "${ASKPASS_SCRIPT}"
+              #!/usr/bin/env bash
+              case "$1" in
+                Username*|username*) printf '%s\n' oauth2 ;;
+                Password*|password*) printf '%s\n' "${GITLAB_TOKEN}" ;;
+                *) printf '%s\n' "${GITLAB_TOKEN}" ;;
+              esac
+              EOF
+              chmod 700 "${ASKPASS_SCRIPT}"
+              export GIT_ASKPASS="${ASKPASS_SCRIPT}" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null
+              if [[ "${_xt}" == "true" ]]; then
+                set -x
+              fi
 
-              if ! exec_action "Clone hco-bundle-registry" 120 "git clone $REPO_URL_WITH_AUTH --depth 50 hco-bundle-registry"; then
+              REPO_URL="https://oauth2@gitlab.cee.redhat.com/openshift-virtualization/konflux-builds/${VERSION}/hco-bundle-registry.git"
+              export REPO_URL
+
+              if ! exec_action "Clone hco-bundle-registry" 120 'git -c credential.helper= clone "$REPO_URL" --depth 50 hco-bundle-registry'; then
                 echo "ERROR: Failed to clone repository"
                 FINAL_EXIT_CODE=1
                 exit 1
               fi
 
               cd hco-bundle-registry
-              git remote set-url origin "$REPO_URL_WITH_AUTH"
               git config user.name "submodule-sync"
               git config user.email "no-reply@redhat.com"
               ACTION_LOG+=("OK|Configure git identity|exit=0|0s")
@@ -329,7 +407,7 @@ spec:
                 # On retry, jitter then reset working tree to latest remote state
                 if [[ $attempt -gt 1 ]]; then
                   sleep $((RANDOM % 5 + 2))
-                  if ! exec_action "Reset to origin/main (attempt ${attempt}/${MAX_PUSH_RETRIES})" 60 "git fetch origin main && git reset --hard origin/main"; then
+                  if ! exec_action "Reset to origin/main (attempt ${attempt}/${MAX_PUSH_RETRIES})" 60 "git -c credential.helper= fetch origin main && git reset --hard origin/main"; then
                     echo "ERROR: Failed to reset to origin/main"
                     FINAL_EXIT_CODE=1
                     exit 1
@@ -367,7 +445,7 @@ spec:
                   exit 1
                 fi
 
-                if exec_action "Push to origin (attempt ${attempt}/${MAX_PUSH_RETRIES})" 60 "git push origin main"; then
+                if exec_action "Push to origin (attempt ${attempt}/${MAX_PUSH_RETRIES})" 60 "git -c credential.helper= push origin main"; then
                   push_succeeded=true
                   break
                 fi
@@ -389,7 +467,7 @@ spec:
               mkdir -p /var/shared/snapshot-objects
               cp components/hco-bundle-registry/snapshot-objects/*.yaml /var/shared/snapshot-objects/ 2>/dev/null || true
 
-              if [[ "$(params.SNAPSHOT)" == *"hco-bundle-registry"* ]]; then
+              if [[ "${SNAPSHOT:-}" == *"hco-bundle-registry"* ]]; then
                 echo "=== PHASE 6: Preparing release data for hco-bundle-registry ==="
                 REPO_REVISION=$(jq -r '.spec.components[0].source.git.revision' <<< "$SNAPSHOT_DATA")
                 echo "│ Repo revision: $REPO_REVISION"
@@ -444,11 +522,12 @@ spec:
             env:
               - name: HOME
                 value: /tmp
-            envFrom:
-              - secretRef:
-                  name: hco-updater-gitlab-token
-              - secretRef:
-                  name: quay-builds-creds
+              - name: SNAPSHOT
+                value: "$(params.SNAPSHOT)"
+              - name: SKELETON_CHART_VERSION
+                value: "$(params.SKELETON_CHART_VERSION)"
+              - name: DEBUG
+                value: "$(params.DEBUG)"
             volumeMounts:
               - name: quay-creds
                 mountPath: /tmp/quay-builds-creds
@@ -466,11 +545,37 @@ spec:
               FINAL_EXIT_CODE=0
 
               # Enable debug mode if requested
-              if [[ "$(params.DEBUG)" == "true" ]]; then
+              if [[ "${DEBUG:-false}" == "true" ]]; then
                 set -x
               fi
 
+              redact_secrets() {
+                local _rxt="false"
+                [[ $- == *x* ]] && _rxt="true"
+                { set +x; } 2>/dev/null
+                local _qp_clean="${QUAY_PASSWORD:-}"
+                _qp_clean="${_qp_clean//$'\r'/}"
+                _qp_clean="${_qp_clean//$'\n'/}"
+                local line
+                while IFS= read -r line || [[ -n "$line" ]]; do
+                  if [[ -n "${_qp_clean}" ]]; then
+                    line="${line//"${_qp_clean}"/[REDACTED]}"
+                  fi
+                  if [[ -n "${QUAY_PASSWORD:-}" && "${QUAY_PASSWORD}" != "${_qp_clean}" ]]; then
+                    line="${line//"${QUAY_PASSWORD}"/[REDACTED]}"
+                  fi
+                  printf '%s\n' "$line"
+                done
+                if [[ "${_rxt}" == "true" ]]; then
+                  set -x
+                fi
+                return 0
+              }
+
               exec_action() {
+                local _xt="false"
+                [[ $- == *x* ]] && _xt="true"
+                { set +x; } 2>/dev/null
                 local action_name="$1"
                 local timeout_secs="${2:-60}"
                 shift 2
@@ -480,7 +585,7 @@ spec:
                 echo ""
                 echo "┌─────────────────────────────────────────────────────────────"
                 echo "│ ACTION: $action_name"
-                echo "│ CMD: $cmd"
+                echo "│ CMD: $(printf '%s' "$cmd" | redact_secrets)"
                 echo "│ TIMEOUT: ${timeout_secs}s"
                 echo "├─────────────────────────────────────────────────────────────"
                 
@@ -493,7 +598,7 @@ spec:
                 local duration=$((end_ts - start_ts))
                 
                 if [[ -n "$output" ]]; then
-                  echo "$output" | sed 's/^/│ /'
+                  printf '%s\n' "$output" | redact_secrets | sed 's/^/│ /'
                 fi
                 
                 local status
@@ -510,11 +615,16 @@ spec:
                 echo "└─────────────────────────────────────────────────────────────"
                 
                 ACTION_LOG+=("$status|$action_name|exit=$exit_code|${duration}s")
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
                 return $exit_code
               }
 
               execution_summary() {
                 local script_exit_code=$?
+                { set +x; } 2>/dev/null
+                rm -f "${HELM_REGISTRY_CONFIG:-${XDG_CONFIG_HOME:-${HOME:-/tmp}/.config}/helm/registry/config.json}"
                 local script_end=$(date +%s)
                 local total_duration=$((script_end - SCRIPT_START))
                 
@@ -568,7 +678,7 @@ spec:
               set -eo pipefail
 
               echo "=== PHASE 1: Checking if hco-bundle-registry release ==="
-              if [[ "$(params.SNAPSHOT)" != *"hco-bundle-registry"* ]]; then
+              if [[ "${SNAPSHOT:-}" != *"hco-bundle-registry"* ]]; then
                 ACTION_LOG+=("OK|Skip - Not hco-bundle-registry|exit=0|0s")
                 echo "│ SKIP: Snapshot does not contain 'hco-bundle-registry'"
                 FINAL_EXIT_CODE=0
@@ -610,7 +720,7 @@ spec:
               CHART_NAME="hco-bundle-registry"
               SKELETON_REGISTRY="quay.io/openshift-virtualization/release-chart"
               TARGET_REGISTRY="quay.io/openshift-virtualization/konflux-builds/v${XY}"
-              SKELETON_VERSION="$(params.SKELETON_CHART_VERSION)"
+              SKELETON_VERSION="${SKELETON_CHART_VERSION:-}"
               echo "│ Chart Name: $CHART_NAME"
               echo "│ Skeleton Registry: $SKELETON_REGISTRY"
               echo "│ Target Registry: $TARGET_REGISTRY"
@@ -629,21 +739,40 @@ spec:
                 exit 1
               fi
 
+              _xt="false"
+              [[ $- == *x* ]] && _xt="true"
+              { set +x; } 2>/dev/null
               DOCKER_CONFIG=$(cat /tmp/quay-builds-creds/.dockerconfigjson)
 
               # Validate JSON
-              if ! echo "$DOCKER_CONFIG" | jq -e . > /dev/null 2>&1; then
+              if ! printf '%s' "$DOCKER_CONFIG" | jq -e . > /dev/null 2>&1; then
+                unset DOCKER_CONFIG
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
                 echo "ERROR: Invalid JSON in docker config"
                 FINAL_EXIT_CODE=1
                 exit 1
               fi
               ACTION_LOG+=("OK|Validate credentials file|exit=0|0s")
 
-              QUAY_USERNAME=$(echo "${DOCKER_CONFIG}" | jq -r '[.auths | to_entries[] | select(.key | contains("quay.io"))] | first | .value.username')
-              QUAY_PASSWORD=$(echo "${DOCKER_CONFIG}" | jq -r '[.auths | to_entries[] | select(.key | contains("quay.io"))] | first | .value.password')
+              QUAY_USERNAME=$(printf '%s' "${DOCKER_CONFIG}" | jq -r '[.auths | to_entries[] | select(.key | contains("quay.io"))] | first | .value.username')
+              QUAY_PASSWORD=$(printf '%s' "${DOCKER_CONFIG}" | jq -r '[.auths | to_entries[] | select(.key | contains("quay.io"))] | first | .value.password')
+              unset DOCKER_CONFIG
 
               if [[ -z "${QUAY_USERNAME}" || "${QUAY_USERNAME}" == "null" ]]; then
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
                 echo "ERROR: Could not extract quay.io credentials from secret"
+                FINAL_EXIT_CODE=1
+                exit 1
+              fi
+              if [[ -z "${QUAY_PASSWORD}" || "${QUAY_PASSWORD}" == "null" ]]; then
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+                echo "ERROR: Could not extract quay.io password from secret"
                 FINAL_EXIT_CODE=1
                 exit 1
               fi
@@ -654,13 +783,16 @@ spec:
               echo ""
               echo "┌─────────────────────────────────────────────────────────────"
               echo "│ ACTION: Login to Quay registry"
-              echo "│ CMD: echo '***' | helm registry login quay.io --username '${QUAY_USERNAME}' --password-stdin"
+              echo "│ CMD: printf '***' | helm registry login quay.io --username '${QUAY_USERNAME}' --password-stdin"
               echo "│ TIMEOUT: 30s"
               echo "├─────────────────────────────────────────────────────────────"
               login_exit=0
-              login_output=$(echo "${QUAY_PASSWORD}" | timeout 30 helm registry login quay.io --username "${QUAY_USERNAME}" --password-stdin 2>&1) || login_exit=$?
+              login_output=$(printf '%s\n' "${QUAY_PASSWORD}" | timeout 30 helm registry login quay.io --username "${QUAY_USERNAME}" --password-stdin 2>&1) || login_exit=$?
               if [[ -n "$login_output" ]]; then
-                echo "$login_output" | sed 's/^/│ /'
+                printf '%s\n' "$login_output" | redact_secrets | sed 's/^/│ /'
+              fi
+              if [[ "${_xt}" == "true" ]]; then
+                set -x
               fi
               echo "├─────────────────────────────────────────────────────────────"
               if [[ $login_exit -eq 0 ]]; then
@@ -910,12 +1042,6 @@ spec:
           - name: send-notification
             image: quay.io/konflux-ci/release-service-utils@sha256:dd7fa6a8d8ade6fbc3ad30d974bb72cdefbdf7fd6a9eafa19c09d0146ece67c1
             env:
-              - name: WEBHOOK_URL
-                valueFrom:
-                  secretKeyRef:
-                    name: slack-cnv-ci-release
-                    key: cnv-ci-release
-                    optional: true
               - name: PIPELINE_NAME
                 value: "update-bundle"
               - name: PIPELINERUN_NAME
@@ -926,13 +1052,39 @@ spec:
                 value: "$(params.snapshot)"
               - name: APPLICATION
                 value: "$(params.APPLICATION)"
+              - name: WEBHOOK_URL
+                valueFrom:
+                  secretKeyRef:
+                    name: slack-cnv-ci-release
+                    key: cnv-ci-release
+                    optional: true
             script: |
               #!/usr/bin/env bash
               set -uo pipefail
 
+              _xt="false"
+              [[ $- == *x* ]] && _xt="true"
+              { set +x; } 2>/dev/null
               if [[ -z "${WEBHOOK_URL:-}" ]]; then
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
                 echo "WARN: slack-cnv-ci-release secret not found — skipping notification"
                 exit 0
+              fi
+
+              WEBHOOK_URL_CLEAN=$(printf '%s' "${WEBHOOK_URL}" | tr -d '\001-\037\177')
+              export WEBHOOK_URL_CLEAN
+              if [[ ! "${WEBHOOK_URL_CLEAN}" =~ ^https:// ]]; then
+                unset WEBHOOK_URL_CLEAN
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+                echo "WARN: Invalid Slack webhook URL scheme — skipping notification"
+                exit 0
+              fi
+              if [[ "${_xt}" == "true" ]]; then
+                set -x
               fi
 
               [[ -z "$APPLICATION" ]] && APPLICATION="unknown"
@@ -959,22 +1111,47 @@ spec:
                   + "*Konflux UI:* <" + $url + "|View pipeline run>\n"
                   + "cc <@U07H968M7E2> <@U05105F0P3J> <@U0B2VSFH9GW> <@U0B2T349UN4>")}')
 
+              CURL_ERR=""
+              trap 'rm -f "${CURL_ERR:-}"' EXIT
+
               MAX_RETRIES=3
               for attempt in $(seq 1 $MAX_RETRIES); do
-                HTTP_CODE=$(curl -sf --max-time 10 -o /dev/null -w "%{http_code}" -X POST \
-                  -H "Content-Type: application/json" \
-                  -d "$PAYLOAD" "$WEBHOOK_URL") || HTTP_CODE="000"
+                _xt="false"
+                [[ $- == *x* ]] && _xt="true"
+                { set +x; } 2>/dev/null
+                CURL_ERR=$(umask 077; mktemp)
+                HTTP_CODE=$(jq -rn 'env.WEBHOOK_URL_CLEAN | "url = " + @json' \
+                  | curl -sS --max-time 10 -o /dev/null -w "%{http_code}" -K - -X POST \
+                    -H "Content-Type: application/json" \
+                    -d "$PAYLOAD" 2>"${CURL_ERR}") || HTTP_CODE="000"
+                curl_err=$(tr '\r\n' '  ' < "${CURL_ERR}" 2>/dev/null || true)
+                rm -f "${CURL_ERR}"
+                if [[ -n "${WEBHOOK_URL_CLEAN:-}" ]]; then
+                  curl_err="${curl_err//"${WEBHOOK_URL_CLEAN}"/[REDACTED]}"
+                fi
+                if [[ -n "${WEBHOOK_URL:-}" ]]; then
+                  curl_err="${curl_err//"${WEBHOOK_URL}"/[REDACTED]}"
+                fi
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
 
                 if [[ "$HTTP_CODE" == "200" ]]; then
+                  unset WEBHOOK_URL_CLEAN
                   echo "Slack notification sent successfully"
                   exit 0
                 fi
 
-                echo "WARN: Slack webhook returned HTTP $HTTP_CODE (attempt ${attempt}/${MAX_RETRIES})"
+                if [[ -n "$curl_err" ]]; then
+                  echo "WARN: Slack webhook returned HTTP $HTTP_CODE (attempt ${attempt}/${MAX_RETRIES}): ${curl_err}"
+                else
+                  echo "WARN: Slack webhook returned HTTP $HTTP_CODE (attempt ${attempt}/${MAX_RETRIES})"
+                fi
                 if [[ "$attempt" -lt "$MAX_RETRIES" ]]; then
                   sleep 2
                 fi
               done
 
+              unset WEBHOOK_URL_CLEAN
               echo "WARN: Slack notification failed after ${MAX_RETRIES} attempts"
               exit 0

@@ -64,7 +64,7 @@ elif mode == "u4":
     docs = ("pipelines/update-bundle.yaml", "fbc/fbc-post-release.yaml", "README.md", "AGENTS.md", ".cursor/rules/030-update-bundle-pipeline.mdc")
     errs += [f"stale {b} in {r}" for r in docs for b in ("4570fc6", "update-bundle.yaml:885") if b in read(r)]
     errs += [f"{r} missing {s}" for r in ("AGENTS.md", ".cursor/rules/030-update-bundle-pipeline.mdc")
-             for s in (exp_sha, "VMER-2555", "update-bundle.yaml:220-229") if s not in read(r)]
+             for s in (exp_sha, "VMER-2555", "VMER-3076", "GIT_ASKPASS", "0 envFrom") if s not in read(r)]
     if errs: raise SystemExit("; ".join(errs))
 PY
 }
@@ -95,6 +95,6 @@ CEOF
   else fail "U3 runtime payload mismatch (bytes=${t_bytes})"; fi
 else fail "U3 runtime simulation gated: ${u3_out}"; fi
 
-if out=$(py_s3b u4); then pass "U4 @ai-rules header, zero stale 4570fc6/:885 refs, and :220-229 VMER-2555 anchor synced"; else fail "U4 ${out}"; fi
+if out=$(py_s3b u4); then pass "U4 @ai-rules header, zero stale 4570fc6/:885 refs, and VMER-3076/VMER-2555 anchors synced"; else fail "U4 ${out}"; fi
 printf -- '--- %d passed, %d failed ---\n' "${PASS_COUNT}" "${FAIL_COUNT}"
 [[ "${FAIL_COUNT}" -eq 0 ]]

@@ -281,7 +281,7 @@ spec:
                 FINAL_EXIT_CODE=1
                 exit 1
               }
-              cat <<'EOF' > "${ASKPASS_SCRIPT}"
+              if ! cat <<'EOF' > "${ASKPASS_SCRIPT}"; then
               #!/usr/bin/env bash
               case "$1" in
                 Username*|username*) printf '%s\n' oauth2 ;;
@@ -289,7 +289,21 @@ spec:
                 *) printf '%s\n' "${GITLAB_TOKEN}" ;;
               esac
               EOF
-              chmod 700 "${ASKPASS_SCRIPT}"
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+                echo "ERROR: Failed to write temporary GIT_ASKPASS script"
+                FINAL_EXIT_CODE=1
+                exit 1
+              fi
+              chmod 700 "${ASKPASS_SCRIPT}" || {
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+                echo "ERROR: Failed to chmod temporary GIT_ASKPASS script"
+                FINAL_EXIT_CODE=1
+                exit 1
+              }
               export GIT_ASKPASS="${ASKPASS_SCRIPT}" GIT_TERMINAL_PROMPT=0 GIT_CONFIG_GLOBAL=/dev/null
               if [[ "${_xt}" == "true" ]]; then
                 set -x
@@ -756,8 +770,24 @@ spec:
               fi
               ACTION_LOG+=("OK|Validate credentials file|exit=0|0s")
 
-              QUAY_USERNAME=$(printf '%s' "${DOCKER_CONFIG}" | jq -r '[.auths | to_entries[] | select(.key | contains("quay.io"))] | first | .value.username')
-              QUAY_PASSWORD=$(printf '%s' "${DOCKER_CONFIG}" | jq -r '[.auths | to_entries[] | select(.key | contains("quay.io"))] | first | .value.password')
+              QUAY_USERNAME=$(printf '%s' "${DOCKER_CONFIG}" | jq -r '[.auths | to_entries[] | select(.key | contains("quay.io"))] | first | .value.username') || {
+                unset DOCKER_CONFIG
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+                echo "ERROR: Failed to parse quay.io credentials from secret"
+                FINAL_EXIT_CODE=1
+                exit 1
+              }
+              QUAY_PASSWORD=$(printf '%s' "${DOCKER_CONFIG}" | jq -r '[.auths | to_entries[] | select(.key | contains("quay.io"))] | first | .value.password') || {
+                unset DOCKER_CONFIG
+                if [[ "${_xt}" == "true" ]]; then
+                  set -x
+                fi
+                echo "ERROR: Failed to parse quay.io credentials from secret"
+                FINAL_EXIT_CODE=1
+                exit 1
+              }
               unset DOCKER_CONFIG
 
               if [[ -z "${QUAY_USERNAME}" || "${QUAY_USERNAME}" == "null" ]]; then

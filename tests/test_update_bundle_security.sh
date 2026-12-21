@@ -380,10 +380,11 @@ write_quay_secret() {
 
 run_step1() {
   local tok="$1" dbg="$2"
+  local snap_override="${3:-v4-21-openshift-virtualization-tenant/hco-bundle-registry-snap-1}"
   local script_f="${SANDBOX}/run-step1.sh" nul_f="${SANDBOX}/step1.nul"
   render_step_script "${EXTRACTED_DIR}/step-update-bundle-raw.sh" "${script_f}" "${SANDBOX}" \
-    "v4-21-openshift-virtualization-tenant/hco-bundle-registry-snap-1" "0.0.0-skeleton" "${dbg}" "0"
-  resolve_env_strict "update_bundle_env" "v4-21-openshift-virtualization-tenant/hco-bundle-registry-snap-1" "0.0.0-skeleton" "${dbg}" "${tok}" "" > "${nul_f}"
+    "${snap_override}" "0.0.0-skeleton" "${dbg}" "0"
+  resolve_env_strict "update_bundle_env" "${snap_override}" "0.0.0-skeleton" "${dbg}" "${tok}" "" > "${nul_f}"
   local rc=0
   set +e
   (
@@ -392,10 +393,6 @@ run_step1() {
     export PATH="${SANDBOX}/bin:${PATH}" HOME="${SANDBOX}/home" TMPDIR="${SANDBOX}/tmp"
     export EXPECTED_GIT_TOKEN="${EXPECTED_GIT_TOKEN:-${tok}}"
     load_nul_env "${nul_f}"
-    # Red-mode compatibility: if YAML still uses envFrom (no secretKeyRef), inject token so Phase 2-5 actually run.
-    if ! has_env_secret_key "update_bundle_env" "GITLAB_TOKEN"; then
-      export GITLAB_TOKEN="${tok}"
-    fi
     bash "${script_f}"
   ) > "${SANDBOX}/step1.log" 2>&1
   rc=$?
@@ -474,6 +471,9 @@ scenario_t1_happy_path_and_redact_return_zero() {
   local ap_path=""
   if [[ -s "${SANDBOX}/askpass-check.json" ]]; then
     ap_path="$("${REAL_JQ}" -r '.askpass_path' "${SANDBOX}/askpass-check.json")"
+    assert_eq "T-1 clone_url is clean token-free oauth2@" \
+      "https://oauth2@gitlab.cee.redhat.com/openshift-virtualization/konflux-builds/v4-21/hco-bundle-registry.git" \
+      "$("${REAL_JQ}" -r '.clone_url' "${SANDBOX}/askpass-check.json")"
     assert_eq "T-1 askpass token verified" "true" "$("${REAL_JQ}" -r '.token_verified' "${SANDBOX}/askpass-check.json")"
     assert_eq "T-1 askpass path non-empty" "true" "$([[ -n "${ap_path}" ]] && echo true || echo false)"
     assert_eq "T-1 askpass deleted on EXIT" "false" "$([[ -n "${ap_path}" && -e "${ap_path}" ]] && echo true || echo false)"
@@ -535,8 +535,23 @@ scenario_t2_http_403_push_failure_no_leak() {
     "$(no_secret_in_paths "${tok}" "${SANDBOX}/captured-git-config" "${SANDBOX}/step1.log" "${SANDBOX}/results" && echo true || echo false)"
   local ap_path=""
   [[ -s "${SANDBOX}/askpass-check.json" ]] && ap_path="$("${REAL_JQ}" -r '.askpass_path' "${SANDBOX}/askpass-check.json")"
+  assert_eq "T-2 clone_url is clean token-free oauth2@" \
+    "https://oauth2@gitlab.cee.redhat.com/openshift-virtualization/konflux-builds/v4-21/hco-bundle-registry.git" \
+    "$("${REAL_JQ}" -r '.clone_url' "${SANDBOX}/askpass-check.json" 2>/dev/null || true)"
   assert_eq "T-2 askpass path was used" "true" "$([[ -n "${ap_path}" ]] && echo true || echo false)"
   assert_eq "T-2 askpass deleted on failure EXIT" "false" "$([[ -n "${ap_path}" && -e "${ap_path}" ]] && echo true || echo false)"
+
+  # T2: invalid namespaces deriving bad VERSION fail closed before git clone
+  local bad_ns
+  for bad_ns in "invalid-ns" "v4-21/../../evil"; do
+    setup_ub_sandbox "t2_badns_$(printf '%s' "${bad_ns}" | tr -c 'a-zA-Z0-9' '_')"
+    "${REAL_JQ}" --arg ns "${bad_ns}" '.metadata.namespace = $ns' "${SANDBOX}/snapshot.json" > "${SANDBOX}/snapshot.json.tmp"
+    mv "${SANDBOX}/snapshot.json.tmp" "${SANDBOX}/snapshot.json"
+    run_step1 "${tok}" "false" "${bad_ns}/hco-bundle-registry-snap-1"
+    assert_ne "T-2 (${bad_ns}) exits non-zero" "0" "${STEP1_EXIT}"
+    assert_contains "T-2 (${bad_ns}) logs Invalid VERSION" "Invalid VERSION" "$(cat "${SANDBOX}/step1.log")"
+    assert_eq "T-2 (${bad_ns}) 0 git clones" "false" "$([[ -s "${SANDBOX}/askpass-check.json" ]] && echo true || echo false)"
+  done
 }
 
 scenario_t3_askpass_isolation_and_real_git_override() {
@@ -545,6 +560,9 @@ scenario_t3_askpass_isolation_and_real_git_override() {
   setup_ub_sandbox "t3"
   run_step1 "${tok}" "false"
   if [[ -s "${SANDBOX}/askpass-check.json" ]]; then
+    assert_eq "T-3 clone_url is clean token-free oauth2@" \
+      "https://oauth2@gitlab.cee.redhat.com/openshift-virtualization/konflux-builds/v4-21/hco-bundle-registry.git" \
+      "$("${REAL_JQ}" -r '.clone_url' "${SANDBOX}/askpass-check.json")"
     assert_eq "T-3 GIT_ASKPASS mode 700" "true" "$("${REAL_JQ}" -r '.mode_700' "${SANDBOX}/askpass-check.json")"
     assert_eq "T-3 GIT_TERMINAL_PROMPT=0" "true" "$("${REAL_JQ}" -r '.terminal_prompt_zero' "${SANDBOX}/askpass-check.json")"
     assert_eq "T-3 GIT_CONFIG_GLOBAL=/dev/null" "true" "$("${REAL_JQ}" -r '.global_cfg_null' "${SANDBOX}/askpass-check.json")"
@@ -633,9 +651,26 @@ for sec in ("tasks", "finally"):
                 errs.append(f"{tname}/{sname} secretKeyRef({min(sec_idx)}) before value({max(val_idx)})")
             if sec == "tasks" and needle in (s.get("script") or ""):
                 errs.append(f"{tname}/{sname} contains inline {needle}*")
+            env_map = {e.get("name"): e for e in env if isinstance(e, dict)}
+            if (tname, sname) == ("update-bundle", "update-bundle"):
+                sk = ((env_map.get("GITLAB_TOKEN") or {}).get("valueFrom") or {}).get("secretKeyRef") or {}
+                if sk.get("name") != "hco-updater-gitlab-token" or sk.get("key") != "GITLAB_TOKEN":
+                    errs.append(f"update-bundle/update-bundle GITLAB_TOKEN secretKeyRef mismatch: {sk}")
+            elif (tname, sname) == ("update-bundle", "push-release-chart"):
+                if sec_idx:
+                    errs.append("update-bundle/push-release-chart must have 0 secretKeyRef entries")
+                if "GITLAB_TOKEN" in env_map:
+                    errs.append("update-bundle/push-release-chart must not define GITLAB_TOKEN")
+            elif (tname, sname) == ("slack-webhook-notification", "send-notification"):
+                sk = ((env_map.get("WEBHOOK_URL") or {}).get("valueFrom") or {}).get("secretKeyRef") or {}
+                if sk.get("name") != "slack-cnv-ci-release" or sk.get("key") != "cnv-ci-release":
+                    errs.append(f"slack/send-notification WEBHOOK_URL secretKeyRef mismatch: {sk}")
+total_bytes = sum(len((s.get("script") or "").encode("utf-8")) for s in spec["tasks"][0]["taskSpec"]["steps"])
+if total_bytes >= 65536:
+    errs.append(f"combined task[0] script bytes {total_bytes} >= 65536")
 if errs:
     print("; ".join(errs)); sys.exit(1)
-print("all steps clean")
+print(f"all steps clean, packed={total_bytes}B")
 PYEOF
   ); then
     pass "T-6 static envFrom / secretKeyRef ordering / zero inline params (${check_out})"

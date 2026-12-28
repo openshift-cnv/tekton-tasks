@@ -2,12 +2,12 @@
 # tests/test_fbc_post_release.sh
 # @ai-rules:
 # 1. [Architecture]: Offline 4-layer ATDD suite for fbc/fbc-post-release.yaml (VMER-2552).
-#    Layer 1: Business scenarios T-1..T-14 (tests/lib/scenarios_*.sh)
+#    Layer 1: Business scenarios T-1..T-15 (tests/lib/scenarios_*.sh)
 #    Layer 2: Domain DSL assertions & golden payload (tests/lib/assertions.sh, golden_payload.sh)
 #    Layer 3: Offline sandbox & PATH stubs kubectl/curl/git/yq (tests/lib/stubs.sh, fixtures.sh, driver.sh)
 #    Layer 4: Runtime YAML script/function extraction (tests/lib/extractor.sh)
 # 2. [Constraint]: Non-aborting runner -- every SUT step executes in an isolated subshell so
-#    RED baseline runs execute all T-1..T-14 scenarios and report total pass/fail counts.
+#    RED baseline runs execute all T-1..T-15 scenarios and report total pass/fail counts.
 # 3. [Constraint]: 100% offline -- GIT_CONFIG_GLOBAL rewrites remotes to local bare git repos
 #    and the git PATH wrapper blocks any unmapped network URL.
 set -euo pipefail
@@ -53,7 +53,7 @@ source "${LIB_DIR}/scenarios_static_and_fallbacks.sh"
 # Layer 4: Extract live step scripts from fbc/fbc-post-release.yaml
 extract_fbc_pipeline_artifacts "${PIPELINE_FILE}" "${EXTRACTED_DIR}"
 
-# Layer 1: Execute all executable specifications T-1..T-10, T-12..T-14 (T-11 retired with J8 removal)
+# Layer 1: Execute all executable specifications T-1..T-10, T-12..T-15 (T-11 retired with J8 removal)
 scenario_t1_valid_stage_and_allowlist
 scenario_t2_valid_production_channels
 scenario_t3_and_t3b_all_dummy_skip
@@ -67,6 +67,7 @@ scenario_t10_and_t10b_secret_hygiene_and_askpass
 scenario_t12_traps_and_warn_flood
 scenario_t13_static_ci_and_sibling_suites
 scenario_t14_strenv_and_slack_fallbacks
+scenario_t15_clone_and_fbc_fetch_retries
 
 echo "--- ${PASS_COUNT} passed, ${FAIL_COUNT} failed ---"
 [[ "${FAIL_COUNT}" -eq 0 ]]

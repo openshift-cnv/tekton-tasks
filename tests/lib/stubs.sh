@@ -42,7 +42,10 @@ setup_sandbox() {
 
   echo "0" > "${SANDBOX}/git-push-attempts"
   echo "0" > "${SANDBOX}/git-fetch-payload-attempts"
+  echo "0" > "${SANDBOX}/git-clone-attempts"
+  echo "0" > "${SANDBOX}/git-fetch-fbc-attempts"
   echo "0" > "${SANDBOX}/yq-payload-calls"
+  : > "${SANDBOX}/git-clone-args.log"
   : > "${SANDBOX}/git-ops.log"
   : > "${SANDBOX}/kubectl-calls.jsonl"
   : > "${SANDBOX}/curl-requests.jsonl"
@@ -476,11 +479,41 @@ verify_askpass_contract() {
 
 if [[ "\${subcmd}" == "clone" ]]; then
   verify_askpass_contract
+  if [[ "\${target_repo}" == "payload" ]]; then
+    ccnt=\$(cat "\${SANDBOX}/git-clone-attempts" 2>/dev/null || echo 0)
+    ccnt=\$((ccnt + 1))
+    echo "\${ccnt}" > "\${SANDBOX}/git-clone-attempts"
+    printf '%s\n' "\$*" >> "\${SANDBOX}/git-clone-args.log"
+    if [[ -n "\${STUB_GIT_CLONE_SLEEP_SECS:-}" ]]; then
+      sleep "\${STUB_GIT_CLONE_SLEEP_SECS}"
+    fi
+    if [[ -n "\${STUB_GIT_CLONE_FAIL_COUNT:-}" && "\${ccnt}" -le "\${STUB_GIT_CLONE_FAIL_COUNT}" ]]; then
+      if [[ "\${STUB_GIT_CLONE_PARTIAL_DIR:-0}" == "1" ]]; then
+        mkdir -p "cnv-fbc-payloads-new/.git"
+      fi
+      echo "fatal: simulated payload clone timeout #\${ccnt}" >&2
+      exit 124
+    fi
+  fi
   "\${REAL_GIT}" "\$@"
   if [[ -f "cnv-fbc-payloads-new/.git/config" ]]; then
     cp "cnv-fbc-payloads-new/.git/config" "\${SANDBOX}/captured-git-config"
   fi
   exit 0
+fi
+
+if [[ "\${subcmd}" == "fetch" && "\${target_repo}" == "fbc" ]]; then
+  fcnt=\$(cat "\${SANDBOX}/git-fetch-fbc-attempts" 2>/dev/null || echo 0)
+  fcnt=\$((fcnt + 1))
+  echo "\${fcnt}" > "\${SANDBOX}/git-fetch-fbc-attempts"
+  if [[ -n "\${STUB_GIT_FBC_FETCH_SLEEP_SECS:-}" ]]; then
+    sleep "\${STUB_GIT_FBC_FETCH_SLEEP_SECS}"
+  fi
+  if [[ -n "\${STUB_GIT_FBC_FETCH_FAIL_COUNT:-}" && "\${fcnt}" -le "\${STUB_GIT_FBC_FETCH_FAIL_COUNT}" ]]; then
+    echo "fatal: simulated cnv-fbc fetch timeout #\${fcnt}" >&2
+    exit 124
+  fi
+  exec "\${REAL_GIT}" "\$@"
 fi
 
 if [[ "\${subcmd}" == "fetch" && "\${target_repo}" == "payload" ]]; then

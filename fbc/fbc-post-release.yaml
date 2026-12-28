@@ -220,13 +220,20 @@ spec:
                 echo "│ CMD: ${cmd}"
                 echo "│ TIMEOUT: ${effective_timeout}s"
                 echo "├─────────────────────────────────────────────────────────────"
-                local output="" exit_code=0
+                local output="" exit_code=0 _xt=0
+                case "$-" in *x*) _xt=1; { set +x; } 2>/dev/null ;; esac
                 output=$(timeout "${effective_timeout}" bash -c "${cmd}" 2>&1) || exit_code=$?
+                if [[ -n "${github_token:+x}" && -n "${github_token}" && -n "${output}" ]]; then
+                  output="${output//"${github_token}"/[REDACTED]}"
+                fi
                 local end_ts duration status
                 end_ts=$(date +%s)
                 duration=$(( end_ts - start_ts ))
                 if [[ -n "${output}" ]]; then
                   printf '%s\n' "${output}" | sed 's/^/│ /'
+                fi
+                if (( _xt )); then
+                  set -x
                 fi
                 if [[ "${exit_code}" -eq 0 ]]; then
                   status="OK"
@@ -416,6 +423,7 @@ spec:
 
               load_fbc_updated_image() {
                 local mode="${1:-strict}"
+                local fbc_fetch_cmd='cd "$GIT_FBC_DIR" && git init -q && git remote add origin "$GIT_FBC_REPO" && git fetch origin "$GIT_FBC_COMMIT" --depth 1 && git checkout -q "$GIT_FBC_COMMIT"'
                 if [[ "${mode}" == "best-effort" ]]; then
                   if [[ -z "${git_repo:-}" || ! "${git_repo}" =~ ${GIT_REPO_SCHEME_RE} || \
                         -z "${ALLOWED_GIT_REPO_RE:-}" || ! "${git_repo}" =~ ${ALLOWED_GIT_REPO_RE} || \
@@ -425,9 +433,41 @@ spec:
                   fi
                   gitfbcdir=$(mktemp -d) || return 1
                   export GIT_FBC_DIR="${gitfbcdir}" GIT_FBC_REPO="${git_repo}" GIT_FBC_COMMIT="${git_commit}"
-                  local rem_fetch=$(( STEP_DEADLINE - $(date +%s) ))
-                  local fetch_to=$(( rem_fetch < 60 ? rem_fetch : 60 ))
-                  if (( fetch_to < 3 )) || ! timeout "${fetch_to}" bash -c 'cd "$GIT_FBC_DIR" && git init -q && git remote add origin "$GIT_FBC_REPO" && git fetch origin "$GIT_FBC_COMMIT" --depth 1 && git checkout -q "$GIT_FBC_COMMIT"' >/dev/null 2>&1; then
+                  local fetch_attempt fetched="false" rem_fetch fetch_to
+                  for (( fetch_attempt = 1; fetch_attempt <= 2; fetch_attempt++ )); do
+                    if (( fetch_attempt > 1 )); then
+                      rem_fetch=$(( STEP_DEADLINE - $(date +%s) ))
+                      if (( rem_fetch < 10 )); then
+                        record_warn "Skipping best-effort cnv-fbc fetch retry (insufficient headroom ${rem_fetch}s)"
+                        break
+                      fi
+                      sleep $(( RANDOM % 5 + 2 ))
+                      rem_fetch=$(( STEP_DEADLINE - $(date +%s) ))
+                      if (( rem_fetch < 10 )); then
+                        record_warn "Skipping best-effort cnv-fbc fetch retry (insufficient headroom ${rem_fetch}s)"
+                        break
+                      fi
+                      if [[ -n "${gitfbcdir:-}" ]]; then
+                        chmod -R u+w "${gitfbcdir}" 2>/dev/null || true
+                        rm -rf "${gitfbcdir}" || true
+                      fi
+                      gitfbcdir=$(mktemp -d) || return 1
+                      export GIT_FBC_DIR="${gitfbcdir}"
+                    else
+                      rem_fetch=$(( STEP_DEADLINE - $(date +%s) ))
+                    fi
+                    fetch_to=$(( rem_fetch < 30 ? rem_fetch : 30 ))
+                    if (( fetch_to < 3 )); then
+                      record_warn "Skipping best-effort cnv-fbc fetch (insufficient headroom ${fetch_to}s)"
+                      break
+                    fi
+                    if timeout "${fetch_to}" bash -c "${fbc_fetch_cmd}" >/dev/null 2>&1; then
+                      fetched="true"
+                      break
+                    fi
+                    record_warn "Best-effort cnv-fbc fetch failed (${git_commit:0:8}, attempt ${fetch_attempt}/2)"
+                  done
+                  if [[ "${fetched}" != "true" ]]; then
                     record_warn "Failed best-effort cnv-fbc fetch (${git_commit:0:8}) during managed failure"
                     return 1
                   fi
@@ -449,10 +489,44 @@ spec:
                     record_error "Invalid Snapshot git_commit SHA: ${git_commit:-empty}"
                     return 1
                   fi
-                  gitfbcdir=$(mktemp -d) || return 1
+                  gitfbcdir=$(mktemp -d) || { record_error "Failed to create temporary directory for cnv-fbc fetch"; return 1; }
                   export GIT_FBC_DIR="${gitfbcdir}" GIT_FBC_REPO="${git_repo}" GIT_FBC_COMMIT="${git_commit}"
-                  if ! exec_action "Fetch cnv-fbc commit" 120 'cd "$GIT_FBC_DIR" && git init -q && git remote add origin "$GIT_FBC_REPO" && git fetch origin "$GIT_FBC_COMMIT" --depth 1 && git checkout -q "$GIT_FBC_COMMIT"'; then
-                    record_error "Failed to fetch cnv-fbc commit ${git_commit}"
+                  local FETCH_MAX_RETRIES=3 fetch_attempt fetch_attempts=0 fetched="false" headroom_aborted="false" rem_fetch=0
+                  for (( fetch_attempt = 1; fetch_attempt <= FETCH_MAX_RETRIES; fetch_attempt++ )); do
+                    if (( fetch_attempt > 1 )); then
+                      rem_fetch=$(( STEP_DEADLINE - $(date +%s) ))
+                      if (( rem_fetch < 15 )); then
+                        headroom_aborted="true"
+                        record_warn "Skipping cnv-fbc fetch retry (insufficient headroom ${rem_fetch}s)"
+                        break
+                      fi
+                      sleep $(( RANDOM % 5 + 2 ))
+                      rem_fetch=$(( STEP_DEADLINE - $(date +%s) ))
+                      if (( rem_fetch < 15 )); then
+                        headroom_aborted="true"
+                        record_warn "Skipping cnv-fbc fetch retry (insufficient headroom ${rem_fetch}s)"
+                        break
+                      fi
+                      if [[ -n "${gitfbcdir:-}" ]]; then
+                        chmod -R u+w "${gitfbcdir}" 2>/dev/null || true
+                        rm -rf "${gitfbcdir}" || true
+                      fi
+                      gitfbcdir=$(mktemp -d) || { record_error "Failed to create temporary directory for cnv-fbc fetch"; return 1; }
+                      export GIT_FBC_DIR="${gitfbcdir}"
+                    fi
+                    fetch_attempts=$(( fetch_attempts + 1 ))
+                    if exec_action "Fetch cnv-fbc commit (attempt ${fetch_attempt})" 60 "${fbc_fetch_cmd}"; then
+                      fetched="true"
+                      break
+                    fi
+                    record_warn "Fetch cnv-fbc commit failed (${git_commit:0:8}, attempt ${fetch_attempt}/${FETCH_MAX_RETRIES})"
+                  done
+                  if [[ "${fetched}" != "true" ]]; then
+                    if [[ "${headroom_aborted}" == "true" ]]; then
+                      record_error "Failed to fetch cnv-fbc commit ${git_commit:0:8} after ${fetch_attempts} attempts (insufficient headroom ${rem_fetch}s)"
+                    else
+                      record_error "Failed to fetch cnv-fbc commit ${git_commit:0:8} after ${fetch_attempts} attempts"
+                    fi
                     return 1
                   fi
                   local updated_img_file="${gitfbcdir}/${cnv_version_raw}/updated_image.yaml"
@@ -813,8 +887,36 @@ spec:
 
               gitpayloaddir=$(mktemp -d)
               export GIT_PAYLOAD_DIR="${gitpayloaddir}"
-              if ! exec_action "Clone cnv-fbc-payloads-new" 120 'cd "$GIT_PAYLOAD_DIR" && git clone https://x-access-token@github.com/openshift-cnv/cnv-fbc-payloads-new.git'; then
-                record_error "Failed to clone cnv-fbc-payloads-new"
+              CLONE_MAX_RETRIES=3
+              clone_attempts=0
+              cloned="false"
+              for (( clone_attempt = 1; clone_attempt <= CLONE_MAX_RETRIES; clone_attempt++ )); do
+                if (( clone_attempt > 1 )); then
+                  rem_clone=$(( STEP_DEADLINE - $(date +%s) ))
+                  if (( rem_clone < 15 )); then
+                    record_error "Failed to clone cnv-fbc-payloads-new after ${clone_attempts} attempts (insufficient headroom ${rem_clone}s)"
+                    exit 1
+                  fi
+                  sleep $(( RANDOM % 5 + 2 ))
+                  rem_clone=$(( STEP_DEADLINE - $(date +%s) ))
+                  if (( rem_clone < 15 )); then
+                    record_error "Failed to clone cnv-fbc-payloads-new after ${clone_attempts} attempts (insufficient headroom ${rem_clone}s)"
+                    exit 1
+                  fi
+                  if [[ -n "${gitpayloaddir:-}" && -e "${gitpayloaddir}/cnv-fbc-payloads-new" ]]; then
+                    chmod -R u+w "${gitpayloaddir}/cnv-fbc-payloads-new" 2>/dev/null || true
+                    rm -rf "${gitpayloaddir}/cnv-fbc-payloads-new" || true
+                  fi
+                fi
+                clone_attempts=$(( clone_attempts + 1 ))
+                if exec_action "Clone cnv-fbc-payloads-new (attempt ${clone_attempt})" 60 'cd "$GIT_PAYLOAD_DIR" && git clone --depth 1 --single-branch --branch main https://x-access-token@github.com/openshift-cnv/cnv-fbc-payloads-new.git'; then
+                  cloned="true"
+                  break
+                fi
+                record_warn "Clone cnv-fbc-payloads-new failed (attempt ${clone_attempt}/${CLONE_MAX_RETRIES})"
+              done
+              if [[ "${cloned}" != "true" ]]; then
+                record_error "Failed to clone cnv-fbc-payloads-new after ${clone_attempts} attempts"
                 exit 1
               fi
               cd "${gitpayloaddir}/cnv-fbc-payloads-new"

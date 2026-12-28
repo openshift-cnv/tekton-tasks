@@ -1,5 +1,8 @@
 # tests/lib/scenarios_resilience.sh
-# Layer 1 ATDD scenarios T-7..T-10b (incl. T-7b, T-9e, T-10b).
+# @ai-rules:
+# 1. [Scope]: Layer 1 ATDD scenarios T-7..T-10b, T-15 (incl. T-7b, T-9e, T-10b, T-15a..T-15f).
+# 2. [Constraint]: Combined raw script byte budget (<65536B) is owned solely by T-13.3.
+# 3. [Constraint]: Keep offline fault-injection tests deterministic and secret-free in logs/results.
 
 scenario_t7_and_t7b_versions_and_golden_parity() {
   begin_scenario "T-7: Given 7 valid version shapes, 3 invalid shapes, 4 valid vs 2 invalid channels, and index_image scalar vs map"
@@ -566,4 +569,196 @@ scenario_t10_and_t10b_secret_hygiene_and_askpass() {
   else
     fail "T-10b askpass-check.json was not written (payload clone did not run)"
   fi
+}
+
+assert_shallow_clone_args() {
+  local label="$1"
+  local args_file="${SANDBOX}/git-clone-args.log"
+  local expected="clone --depth 1 --single-branch --branch main https://x-access-token@github.com/openshift-cnv/cnv-fbc-payloads-new.git"
+  if [[ ! -s "${args_file}" ]]; then
+    fail "${label} (missing or empty git-clone-args.log)"
+    return
+  fi
+  local line bad=0 count=0
+  while IFS= read -r line; do
+    count=$((count + 1))
+    if [[ "${line}" != "${expected}" ]]; then
+      fail "${label} line ${count} (expected=${expected@Q}, got=${line@Q})"
+      bad=1
+    fi
+  done < "${args_file}"
+  if [[ "${bad}" -eq 0 ]]; then
+    pass "${label} (${count} shallow clone call(s))"
+  fi
+}
+
+scenario_t15_clone_and_fbc_fetch_retries() {
+  begin_scenario "T-15: Given payload clone/shallow-race and cnv-fbc fetch faults, bounded retries and headroom guards hold"
+
+  local sha
+
+  # T-15a: Transient clone timeout with STUB_GIT_CLONE_PARTIAL_DIR=1 cleanup -> recovers on attempt 2
+  setup_sandbox "t15a_clone_retry_partial_dir"
+  reset_driver_knobs
+  sha="$(seed_fbc_commit "${GOLDEN_CNV_VERSION}" "${GOLDEN_CHANNEL}" "${GOLDEN_IMAGE_SHA}" "${GOLDEN_BUNDLE_VERSION}" "${GOLDEN_BUNDLE_URL}")"
+  write_snapshot_fixture "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_APPLICATION}" "${GOLDEN_COMPONENT}" "${GOLDEN_FBC_FRAGMENT}" "${FIXTURE_FBC_REPO_URL}" "${sha}"
+  write_release_fixtures "${GOLDEN_RELEASE_ID}" "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_RELEASEPLAN_ID}" "${GOLDEN_CNV_VERSION}" "True" "${GOLDEN_INDEX_IMAGE}" "keyed"
+
+  STUB_GIT_CLONE_FAIL_COUNT=1 STUB_GIT_CLONE_PARTIAL_DIR=1 run_step_get_info
+  assert_eq "T-15a transient clone failure with partial dir exits 0" "0" "${GET_INFO_EXIT}"
+  assert_eq "T-15a clone retried cleanly (2 attempts)" "2" "$(cat "${SANDBOX}/git-clone-attempts")"
+  assert_shallow_clone_args "T-15a clone uses --depth 1 --single-branch --branch main"
+  assert_contains "T-15a logs WARN on retry" "WARN:" "$(cat "${SANDBOX}/get-info.log")"
+  assert_not_contains "T-15a cleared partial dir before retry" "already exists and is not an empty directory" "$(cat "${SANDBOX}/get-info.log")"
+  assert_eq "T-15a payload committed after clone retry" "${GOLDEN_BUNDLE_VERSION}" "$(yq -r '.hco_bundle_version' <<< "$(read_pushed_payload "v4-21/lanes/candidate/stage/payload.yaml")" 2>/dev/null || true)"
+
+  # T-15b: Clone exhaustion (3/3 fails) -> fails closed with clean error-summary & <600B ASCII tail
+  setup_sandbox "t15b_clone_exhausted"
+  reset_driver_knobs
+  sha="$(seed_fbc_commit "${GOLDEN_CNV_VERSION}" "${GOLDEN_CHANNEL}" "${GOLDEN_IMAGE_SHA}" "${GOLDEN_BUNDLE_VERSION}" "${GOLDEN_BUNDLE_URL}")"
+  write_snapshot_fixture "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_APPLICATION}" "${GOLDEN_COMPONENT}" "${GOLDEN_FBC_FRAGMENT}" "${FIXTURE_FBC_REPO_URL}" "${sha}"
+  write_release_fixtures "${GOLDEN_RELEASE_ID}" "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_RELEASEPLAN_ID}" "${GOLDEN_CNV_VERSION}" "True" "${GOLDEN_INDEX_IMAGE}" "keyed"
+
+  STUB_GIT_CLONE_FAIL_COUNT=3 run_step_get_info
+  assert_eq "T-15b exhausted clone (3/3) exits 1" "1" "${GET_INFO_EXIT}"
+  assert_eq "T-15b exhausted clone made 3 attempts" "3" "$(cat "${SANDBOX}/git-clone-attempts")"
+  assert_shallow_clone_args "T-15b exhausted clone used shallow single-branch flags"
+  assert_result_nonempty_under_200 "T-15b clone error-summary" "error-summary"
+  assert_contains "T-15b error-summary reports 3 attempts" "Failed to clone cnv-fbc-payloads-new after 3 attempts" "$(read_result_file "error-summary")"
+  assert_ascii_tail_has_error "T-15b ASCII error tail <600B" "${SANDBOX}/get-info.log"
+
+  # T-15c: Clone low-headroom abort on retry (25s budget - 12s sleep - 2..6s jitter <= 11s < 15s)
+  setup_sandbox "t15c_clone_low_headroom"
+  reset_driver_knobs
+  SCENARIO_GETINFO_STEP_BUDGET_SECS="25"
+  sha="$(seed_fbc_commit "${GOLDEN_CNV_VERSION}" "${GOLDEN_CHANNEL}" "${GOLDEN_IMAGE_SHA}" "${GOLDEN_BUNDLE_VERSION}" "${GOLDEN_BUNDLE_URL}")"
+  write_snapshot_fixture "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_APPLICATION}" "${GOLDEN_COMPONENT}" "${GOLDEN_FBC_FRAGMENT}" "${FIXTURE_FBC_REPO_URL}" "${sha}"
+  write_release_fixtures "${GOLDEN_RELEASE_ID}" "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_RELEASEPLAN_ID}" "${GOLDEN_CNV_VERSION}" "True" "${GOLDEN_INDEX_IMAGE}" "keyed"
+
+  STUB_GIT_CLONE_FAIL_COUNT=3 STUB_GIT_CLONE_SLEEP_SECS=12 run_step_get_info
+  assert_eq "T-15c clone low-headroom exits 1" "1" "${GET_INFO_EXIT}"
+  assert_eq "T-15c clone retry aborted (only 1 attempt)" "1" "$(cat "${SANDBOX}/git-clone-attempts")"
+  assert_shallow_clone_args "T-15c clone low-headroom used shallow single-branch flags"
+  assert_contains "T-15c error-summary mentions insufficient headroom" "Failed to clone cnv-fbc-payloads-new after 1 attempts (insufficient headroom" "$(read_result_file "error-summary")"
+  assert_ascii_tail_has_error "T-15c ASCII error tail <600B" "${SANDBOX}/get-info.log"
+
+  # T-15d: Shallow clone + competing remote push + guard_lane_version diff & retry push success
+  setup_sandbox "t15d_shallow_clone_race_guard"
+  reset_driver_knobs
+  seed_payload_lane_commit "v4-21/lanes/candidate/stage/payload.yaml" "v4.21.27.rhel9-1" "candidate" "v4-21"
+  sha="$(seed_fbc_commit "${GOLDEN_CNV_VERSION}" "${GOLDEN_CHANNEL}" "${GOLDEN_IMAGE_SHA}" "${GOLDEN_BUNDLE_VERSION}" "${GOLDEN_BUNDLE_URL}")"
+  write_snapshot_fixture "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_APPLICATION}" "${GOLDEN_COMPONENT}" "${GOLDEN_FBC_FRAGMENT}" "${FIXTURE_FBC_REPO_URL}" "${sha}"
+  write_release_fixtures "${GOLDEN_RELEASE_ID}" "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_RELEASEPLAN_ID}" "${GOLDEN_CNV_VERSION}" "True" "${GOLDEN_INDEX_IMAGE}" "keyed"
+
+  GIT_WRAPPER_MODE="race_same_lane" \
+  RACE_LANE_PATH="v4-21/lanes/candidate/stage/payload.yaml" \
+  RACE_REMOTE_BUNDLE_VERSION="v4.21.28.rhel9-1" \
+  run_step_get_info
+  assert_eq "T-15d shallow clone + race retry exits 0" "0" "${GET_INFO_EXIT}"
+  assert_eq "T-15d single shallow clone executed" "1" "$(cat "${SANDBOX}/git-clone-attempts")"
+  assert_shallow_clone_args "T-15d clone uses --depth 1 --single-branch --branch main"
+  assert_eq "T-15d retried push succeeded (2 attempts)" "2" "$(cat "${SANDBOX}/git-push-attempts")"
+  assert_contains "T-15d guard_lane_version detected competing diff" "Advancing lane v4-21/lanes/candidate/stage/payload.yaml over older concurrent build" "$(cat "${SANDBOX}/get-info.log")"
+  assert_eq "T-15d lane advanced to ${GOLDEN_BUNDLE_VERSION}" "${GOLDEN_BUNDLE_VERSION}" "$(yq -r '.hco_bundle_version' <<< "$(read_pushed_payload "v4-21/lanes/candidate/stage/payload.yaml")" 2>/dev/null || true)"
+
+  # T-15e: Transient strict Fetch cnv-fbc commit failure -> recovers on attempt 2 (fresh GIT_FBC_DIR)
+  setup_sandbox "t15e_fbc_fetch_retry"
+  reset_driver_knobs
+  sha="$(seed_fbc_commit "${GOLDEN_CNV_VERSION}" "${GOLDEN_CHANNEL}" "${GOLDEN_IMAGE_SHA}" "${GOLDEN_BUNDLE_VERSION}" "${GOLDEN_BUNDLE_URL}")"
+  write_snapshot_fixture "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_APPLICATION}" "${GOLDEN_COMPONENT}" "${GOLDEN_FBC_FRAGMENT}" "${FIXTURE_FBC_REPO_URL}" "${sha}"
+  write_release_fixtures "${GOLDEN_RELEASE_ID}" "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_RELEASEPLAN_ID}" "${GOLDEN_CNV_VERSION}" "True" "${GOLDEN_INDEX_IMAGE}" "keyed"
+
+  STUB_GIT_FBC_FETCH_FAIL_COUNT=1 run_step_get_info
+  assert_eq "T-15e transient strict cnv-fbc fetch exits 0" "0" "${GET_INFO_EXIT}"
+  assert_eq "T-15e strict cnv-fbc fetch retried (2 attempts)" "2" "$(cat "${SANDBOX}/git-fetch-fbc-attempts")"
+  assert_contains "T-15e logs WARN on fetch retry" "WARN:" "$(cat "${SANDBOX}/get-info.log")"
+  assert_not_contains "T-15e fresh GIT_FBC_DIR avoided remote origin collision" "remote origin already exists" "$(cat "${SANDBOX}/get-info.log")"
+  assert_eq "T-15e payload committed after fetch retry" "${GOLDEN_BUNDLE_VERSION}" "$(yq -r '.hco_bundle_version' <<< "$(read_pushed_payload "v4-21/lanes/candidate/stage/payload.yaml")" 2>/dev/null || true)"
+
+  # T-15e2: Strict Fetch cnv-fbc commit exhaustion (3/3 fails) -> exit 1, 0 clone attempts, <600B ASCII tail
+  setup_sandbox "t15e2_fbc_fetch_exhausted"
+  reset_driver_knobs
+  sha="$(seed_fbc_commit "${GOLDEN_CNV_VERSION}" "${GOLDEN_CHANNEL}" "${GOLDEN_IMAGE_SHA}" "${GOLDEN_BUNDLE_VERSION}" "${GOLDEN_BUNDLE_URL}")"
+  write_snapshot_fixture "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_APPLICATION}" "${GOLDEN_COMPONENT}" "${GOLDEN_FBC_FRAGMENT}" "${FIXTURE_FBC_REPO_URL}" "${sha}"
+  write_release_fixtures "${GOLDEN_RELEASE_ID}" "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_RELEASEPLAN_ID}" "${GOLDEN_CNV_VERSION}" "True" "${GOLDEN_INDEX_IMAGE}" "keyed"
+
+  STUB_GIT_FBC_FETCH_FAIL_COUNT=3 run_step_get_info
+  assert_eq "T-15e2 exhausted strict fetch (3/3) exits 1" "1" "${GET_INFO_EXIT}"
+  assert_eq "T-15e2 exhausted strict fetch made 3 attempts" "3" "$(cat "${SANDBOX}/git-fetch-fbc-attempts")"
+  assert_eq "T-15e2 exhausted strict fetch made 0 clone attempts" "0" "$(cat "${SANDBOX}/git-clone-attempts")"
+  assert_result_nonempty_under_200 "T-15e2 strict fetch error-summary" "error-summary"
+  assert_contains "T-15e2 error-summary reports 3 attempts" "after 3 attempts" "$(read_result_file "error-summary")"
+  assert_ascii_tail_has_error "T-15e2 ASCII error tail <600B" "${SANDBOX}/get-info.log"
+
+  # T-15e3: Strict fetch low-headroom abort on retry (25s budget - 12s sleep <= 13s < 15s)
+  setup_sandbox "t15e3_fbc_fetch_low_headroom"
+  reset_driver_knobs
+  SCENARIO_GETINFO_STEP_BUDGET_SECS="25"
+  sha="$(seed_fbc_commit "${GOLDEN_CNV_VERSION}" "${GOLDEN_CHANNEL}" "${GOLDEN_IMAGE_SHA}" "${GOLDEN_BUNDLE_VERSION}" "${GOLDEN_BUNDLE_URL}")"
+  write_snapshot_fixture "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_APPLICATION}" "${GOLDEN_COMPONENT}" "${GOLDEN_FBC_FRAGMENT}" "${FIXTURE_FBC_REPO_URL}" "${sha}"
+  write_release_fixtures "${GOLDEN_RELEASE_ID}" "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_RELEASEPLAN_ID}" "${GOLDEN_CNV_VERSION}" "True" "${GOLDEN_INDEX_IMAGE}" "keyed"
+
+  STUB_GIT_FBC_FETCH_FAIL_COUNT=3 STUB_GIT_FBC_FETCH_SLEEP_SECS=12 run_step_get_info
+  assert_eq "T-15e3 strict fetch low-headroom exits 1" "1" "${GET_INFO_EXIT}"
+  assert_eq "T-15e3 strict fetch retry aborted (only 1 attempt)" "1" "$(cat "${SANDBOX}/git-fetch-fbc-attempts")"
+  assert_contains "T-15e3 error-summary mentions insufficient headroom" "insufficient headroom" "$(read_result_file "error-summary")"
+  assert_ascii_tail_has_error "T-15e3 ASCII error tail <600B" "${SANDBOX}/get-info.log"
+
+  # T-15f: Best-effort fetch transient recovery + 2-attempt quiet cap & DEBUG askpass clone retry
+  setup_sandbox "t15f_best_effort_fbc_recover"
+  reset_driver_knobs
+  sha="$(seed_fbc_commit "${GOLDEN_CNV_VERSION}" "${GOLDEN_CHANNEL}" "${GOLDEN_IMAGE_SHA}" "${GOLDEN_BUNDLE_VERSION}" "${GOLDEN_BUNDLE_URL}")"
+  write_snapshot_fixture "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_APPLICATION}" "${GOLDEN_COMPONENT}" "${GOLDEN_FBC_FRAGMENT}" "${FIXTURE_FBC_REPO_URL}" "${sha}"
+  write_release_fixtures "${GOLDEN_RELEASE_ID}" "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_RELEASEPLAN_ID}" "${GOLDEN_CNV_VERSION}" "False" "" "empty" "timeout_attempts" "Failed"
+
+  STUB_GIT_FBC_FETCH_FAIL_COUNT=1 run_step_get_info
+  assert_eq "T-15f best-effort transient recovery exits 1 (managed failure)" "1" "${GET_INFO_EXIT}"
+  assert_eq "T-15f best-effort transient recovery made 2 attempts" "2" "$(cat "${SANDBOX}/git-fetch-fbc-attempts")"
+  assert_result_eq "T-15f best-effort recovery populated hco-bundle-version" "hco-bundle-version" "${GOLDEN_BUNDLE_VERSION}"
+  assert_contains "T-15f best-effort recovery preserves primary PipelineRunTimeout" "PipelineRunTimeout" "$(read_result_file "error-summary")"
+
+  setup_sandbox "t15f_best_effort_fbc_retry"
+  reset_driver_knobs
+  sha="$(seed_fbc_commit "${GOLDEN_CNV_VERSION}" "${GOLDEN_CHANNEL}" "${GOLDEN_IMAGE_SHA}" "${GOLDEN_BUNDLE_VERSION}" "${GOLDEN_BUNDLE_URL}")"
+  write_snapshot_fixture "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_APPLICATION}" "${GOLDEN_COMPONENT}" "${GOLDEN_FBC_FRAGMENT}" "${FIXTURE_FBC_REPO_URL}" "${sha}"
+  write_release_fixtures "${GOLDEN_RELEASE_ID}" "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_RELEASEPLAN_ID}" "${GOLDEN_CNV_VERSION}" "False" "" "empty" "timeout_attempts" "Failed"
+
+  STUB_GIT_FBC_FETCH_FAIL_COUNT=2 run_step_get_info
+  assert_eq "T-15f best-effort managed failure exits 1" "1" "${GET_INFO_EXIT}"
+  assert_eq "T-15f best-effort cnv-fbc fetch capped at 2 attempts" "2" "$(cat "${SANDBOX}/git-fetch-fbc-attempts")"
+  assert_contains "T-15f preserves primary PipelineRunTimeout" "PipelineRunTimeout" "$(read_result_file "error-summary")"
+  assert_contains "T-15f logs WARN on best-effort exhaustion" "WARN:" "$(cat "${SANDBOX}/get-info.log")"
+  assert_not_contains "T-15f best-effort skips exec_action noise" "Fetch cnv-fbc commit (attempt" "$(cat "${SANDBOX}/get-info.log")"
+  assert_not_contains "T-15f best-effort avoids ERROR_LOG pollution" "Failed to fetch cnv-fbc commit" "$(cat "${SANDBOX}/get-info.log")"
+
+  local retry_tok="secret_retry_tok_456"
+  setup_sandbox "t15f_askpass_clone_retry"
+  reset_driver_knobs
+  SCENARIO_DEBUG="true"
+  SCENARIO_GITHUB_TOKEN="${retry_tok}"
+  sha="$(seed_fbc_commit "${GOLDEN_CNV_VERSION}" "${GOLDEN_CHANNEL}" "${GOLDEN_IMAGE_SHA}" "${GOLDEN_BUNDLE_VERSION}" "${GOLDEN_BUNDLE_URL}")"
+  write_snapshot_fixture "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_APPLICATION}" "${GOLDEN_COMPONENT}" "${GOLDEN_FBC_FRAGMENT}" "${FIXTURE_FBC_REPO_URL}" "${sha}"
+  write_release_fixtures "${GOLDEN_RELEASE_ID}" "${GOLDEN_SNAPSHOT_ID}" "${GOLDEN_RELEASEPLAN_ID}" "${GOLDEN_CNV_VERSION}" "True" "${GOLDEN_INDEX_IMAGE}" "keyed"
+
+  GIT_WRAPPER_MODE="verify_askpass" EXPECTED_GITHUB_TOKEN="${retry_tok}" \
+    STUB_GIT_CLONE_FAIL_COUNT=1 STUB_GIT_CLONE_PARTIAL_DIR=1 run_step_get_info
+  assert_eq "T-15f askpass + clone retry exits 0" "0" "${GET_INFO_EXIT}"
+  assert_eq "T-15f askpass + clone retry made 2 clone attempts" "2" "$(cat "${SANDBOX}/git-clone-attempts")"
+  if [[ -s "${SANDBOX}/askpass-check.json" ]]; then
+    assert_eq "T-15f winning attempt GIT_ASKPASS verified" "true" "$(jq -r '.askpass_verified' "${SANDBOX}/askpass-check.json")"
+    assert_eq "T-15f winning attempt GIT_TERMINAL_PROMPT=0" "true" "$(jq -r '.terminal_prompt_zero' "${SANDBOX}/askpass-check.json")"
+    assert_eq "T-15f winning attempt GIT_ASKPASS mode 700" "true" "$(jq -r '.mode_700' "${SANDBOX}/askpass-check.json")"
+    local retry_ap_file
+    retry_ap_file="$(jq -r '.askpass_path' "${SANDBOX}/askpass-check.json")"
+    assert_eq "T-15f ephemeral GIT_ASKPASS cleaned on EXIT" "false" "$([[ -n "${retry_ap_file}" && -e "${retry_ap_file}" ]] && echo true || echo false)"
+  else
+    fail "T-15f askpass-check.json missing after clone retry"
+  fi
+  local retry_leaked=0 retry_target
+  for retry_target in "${SANDBOX}/get-info.log" "${SANDBOX}/captured-git-config" "${SANDBOX}/results"; do
+    if [[ -e "${retry_target}" ]] && grep -rnqF "${retry_tok}" "${retry_target}" 2>/dev/null; then
+      retry_leaked=1
+    fi
+  done
+  assert_eq "T-15f DEBUG=true zero token leak across log/git-config/results" "0" "${retry_leaked}"
 }

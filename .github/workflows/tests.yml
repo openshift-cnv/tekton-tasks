@@ -1,0 +1,81 @@
+# .github/workflows/tests.yml
+name: tests
+
+on:
+  pull_request:
+    branches:
+      - main
+      - fbc-postrelease
+  push:
+    branches:
+      - main
+      - fbc-postrelease
+
+permissions:
+  contents: read
+
+jobs:
+  shell-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Install runtime-matched CLI dependencies
+        run: |
+          set -euo pipefail
+          python3 -c 'import yaml' 2>/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq python3-yaml)
+          command -v jq >/dev/null 2>&1 || (sudo apt-get update -qq && sudo apt-get install -y -qq jq)
+          jq_ver="$(jq --version)"
+          echo "${jq_ver}"
+          python3 -c 'import re, sys; m = re.search(r"(\d+)\.(\d+)", sys.argv[1]); assert m and (int(m.group(1)), int(m.group(2))) >= (1, 7), f"jq >= 1.7 required, got {sys.argv[1]!r}"' "${jq_ver}"
+          command -v iconv >/dev/null 2>&1
+          curl -fsSL --retry 3 --max-time 60 -o /tmp/yq https://github.com/mikefarah/yq/releases/download/v4.34.1/yq_linux_amd64
+          echo "c5a92a572b3bd0024c7b1fe8072be3251156874c05f017c23f9db7b3254ae71a  /tmp/yq" | sha256sum -c -
+          sudo install -m 0755 /tmp/yq /usr/local/bin/yq
+          rm -f /tmp/yq
+          yq_ver="$(yq --version)"
+          echo "${yq_ver}"
+          [[ "${yq_ver}" == *"v4.34.1"* ]] || { echo "Expected yq v4.34.1, got: ${yq_ver}" >&2; exit 1; }
+      - name: Validate YAML and bash syntax
+        run: |
+          set -euo pipefail
+          python3 - <<'PYEOF'
+          import glob, subprocess, tempfile, yaml
+
+          for path in sorted(glob.glob("**/*.yaml", recursive=True) + glob.glob(".github/workflows/*.yml")):
+              with open(path, encoding="utf-8") as f:
+                  docs = list(yaml.safe_load_all(f))
+              print(f"YAML valid: {path} ({len(docs)} document(s))")
+              for doc in docs:
+                  if not isinstance(doc, dict):
+                      continue
+                  spec = doc.get("spec") or {}
+                  steps = list(spec.get("steps") or [])
+                  for task in list(spec.get("tasks") or []) + list(spec.get("finally") or []):
+                      ts = task.get("taskSpec") or {}
+                      steps.extend(ts.get("steps") or [])
+                  for idx, st in enumerate(steps):
+                      scr = st.get("script")
+                      if isinstance(scr, str):
+                          first_line = scr.lstrip().splitlines()[0] if scr.strip() else ""
+                          if not (first_line.startswith("#!") and "bash" in first_line.split("/")[-1]):
+                              print(f"  skip bash -n (non-bash shebang): {path} step[{idx}] ({st.get('name', 'unnamed')})")
+                              continue
+                          with tempfile.NamedTemporaryFile("w", suffix=".sh", delete=True) as tf:
+                              tf.write(scr)
+                              tf.flush()
+                              subprocess.run(["bash", "-n", tf.name], check=True)
+                              print(f"  bash -n OK: {path} step[{idx}] ({st.get('name', 'unnamed')})")
+          PYEOF
+      - name: Run shell tests
+        env:
+          FBC_SKIP_SIBLING_SUITES: "1"
+        run: |
+          set -euo pipefail
+          for test_script in tests/*.sh; do
+            bash -n "${test_script}"
+            echo "=== ${test_script} ==="
+            FBC_SKIP_SIBLING_SUITES=1 bash "${test_script}"
+          done

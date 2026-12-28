@@ -46,14 +46,13 @@ Step 2 gates on snapshot type at Phase 1: if the snapshot name does not contain 
 
 | Secret Name | Type | Used By | Purpose |
 |-------------|------|---------|---------|
-| `hco-updater-gitlab-token` | envFrom | Both steps | GitLab API token (`GITLAB_TOKEN` env var) |
-| `quay-builds-creds` | envFrom + volumeMount | Step 2 | Quay robot account credentials |
+| `hco-updater-gitlab-token` | `env: secretKeyRef` (`optional: true`, last) | Step 1 only | GitLab API token (`GITLAB_TOKEN` via ephemeral `GIT_ASKPASS`) |
+| `quay-builds-creds` | `volumeMount` (`0 envFrom`) | Step 2 | Quay robot account credentials (`.dockerconfigjson`) |
+| `slack-cnv-ci-release` | `env: secretKeyRef` (`optional: true`, last) | `finally.slack-webhook-notification` | Slack webhook URL (`WEBHOOK_URL` via `curl -K - -sS`) |
 
 ### Quay Auth Pattern (Step 2)
 
-The `quay-builds-creds` secret is both:
-1. **Volume-mounted** at `/tmp/quay-builds-creds` (provides `.dockerconfigjson` file)
-2. **Injected via envFrom** (keys become env vars; `.dockerconfigjson` is skipped as invalid env name)
+The `quay-builds-creds` secret is **volume-mounted** at `/tmp/quay-builds-creds` (provides `.dockerconfigjson` file), with **`0 envFrom`** on both steps (`VMER-3076`).
 
 The script reads credentials from the volume mount, NOT the env vars:
 ```
@@ -127,12 +126,14 @@ BUNDLE_VERSION = "4.20.8-rhel9.47"  (from build-bundle.json → Tekton result)
 
 ## Known Gotchas
 
-1. **Double kubectl fetch (Step 1, Phase 1)**: The snapshot is fetched once via `exec_action` (for logging) and once directly (for data capture). `exec_action` runs in a subshell so its output cannot be captured by the caller. Future fix: write output to a temp file.
+1. **Double kubectl fetch (Step 1, Phase 1)**: The snapshot is fetched once via `exec_action` (for logging) and once directly (for data capture). Use `run_capture()` from `.cursor/rules/020-execution-layer-reference.mdc` (`timeout bash -c` isolating stdout/stderr to temp files) when migrating `update-bundle` (`VMER-2555` PR #2).
 
-2. **Token in git clone log (Step 1, Phase 2)**: `REPO_URL_WITH_AUTH` embeds the GitLab token and is logged by `exec_action`'s CMD line. Consider sanitizing the display URL.
+2. **GitLab HTTPS auth & secret hardening (`VMER-3076`, resolved)**: Step 1 replaces embedded `oauth2:` clone/push URLs with ephemeral `GIT_ASKPASS` (`umask 077`, `<<'EOF'`, `chmod 700`, `printf '%s\n'`), `GIT_TERMINAL_PROMPT=0`, `GIT_CONFIG_GLOBAL=/dev/null`, and `-c credential.helper=` (preserving `/etc/gitconfig`). Both main steps enforce `0 envFrom`, `env:` param binding, entry `_xt` xtrace guards, stdin `redact_secrets()`, and `EXIT` credential cleanup; `finally.slack-webhook-notification` places `WEBHOOK_URL` `secretKeyRef` strictly after `value:` entries and sends via `jq env.WEBHOOK_URL_CLEAN` → `curl -K - -sS` with isolated `CURL_ERR` redaction. Execution-layer parity (`FINAL_EXIT_CODE=""`, `on_err`, `run_capture()`, `bash -c` CR-field validation) remains narrowed to `VMER-2555` (PR #2).
 
 3. **jq null OS field**: The jq expression at Step 1 line 345 always produces a dash (`X.Y.Z-{os}.{release}`). If `.os` is null in `build-bundle.json`, BUNDLE_VERSION becomes `4.12.36-null.36`. The hydration code guards against `OS_SUFFIX == "null"`.
 
 4. **Tekton result size limit**: Individual results are capped at ~4KB. If `snapshots-to-release` JSON grows large (many components), it may exceed this. Monitor snapshot counts.
 
-5. **exec_action subshell environment**: `exec_action` runs commands via `timeout ... bash -c "..."`. The child process inherits `HOME` and all exported vars, but does NOT have access to unexported shell functions. Use `export -f` when passing functions.
+5. **exec_action subshell environment**: `exec_action` runs commands via `timeout ... bash -c "..."`, inheriting `HOME` and exported env vars (`export VAR` / `export -f` for functions) while keeping credentials in `GIT_ASKPASS` or exported env vars rather than inline `$cmd` text (see `.cursor/rules/020-execution-layer-reference.mdc`).
+
+6. **`notify-datadog` git revision pin (`VMER-2649` / `VMER-2654`)**: `pipelines/update-bundle.yaml` pins `finally.notify-datadog` (`onError: continue`, `timeout: "5m"`, `0` `debug` params per `CWE-532`) to `919a7bdf747c382ac229df0ea7cf06b0fbb8ec55` (`v1.2`, where `PARAM_TAGS` `env:`, `kctl()` `_xt` xtrace suppression, and `<3900B` `json:build-status-meta` emission are active); `pipelines/README.md:60` validation doc cleanup remains tracked in `VMER-2555`.

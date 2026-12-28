@@ -39,7 +39,7 @@ FINAL_EXIT_CODE=""
 | Command Type | Recommended Timeout |
 |-------------|---------------------|
 | kubectl/oc API calls | 15s-30s via outer OS `timeout` / `run_capture` (never `--request-timeout` on bare in-cluster `kubectl`) |
-| git clone | 120s |
+| git clone | 60s (shallow `--depth 1 --single-branch`, 3x bounded retries); 120s (full clone) |
 | git fetch/push | 45s-60s |
 | helm pull/push | 120s |
 | helm lint/package | 30s |
@@ -48,7 +48,7 @@ FINAL_EXIT_CODE=""
 ### Git Sync & Credential Patterns
 
 - **Git HTTPS Auth**: Create an ephemeral mode-`700` `GIT_ASKPASS` script under `_xt` xtrace suppression (`export GIT_ASKPASS GIT_TERMINAL_PROMPT=0`) and clone `https://x-access-token@github.com/<org>/<repo>.git` with repo-local `git config user.*`.
-- **Idempotent Retry Loop**: On push contention, sleep with jitter (`$(( RANDOM % 5 + 2 ))`), run `git fetch origin main && git reset --hard origin/main`, regenerate payload deterministically, check `git diff --cached --quiet` for clean no-op reruns, and retry up to 5 attempts while `STEP_DEADLINE` headroom `>= 15s`.
+- **Idempotent Retry Loop**: On push contention, sleep with jitter (`$(( RANDOM % 5 + 2 ))`), run `git fetch --depth 1 origin main && git reset --hard origin/main`, regenerate payload deterministically, check `git diff --cached --quiet` for clean no-op reruns, and retry up to 5 attempts while `STEP_DEADLINE` headroom `>= 15s`.
 - **Registry Auth (Quay OCI)**: Mount `.dockerconfigjson` via `volumeMounts`, extract credentials via `jq`, and run `helm registry login` inline under xtrace suppression.
 - **Image Pinning**: Pin every step container image by immutable `@sha256:` digest.
 

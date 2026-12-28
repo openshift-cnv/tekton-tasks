@@ -42,7 +42,13 @@ setup_sandbox() {
 
   echo "0" > "${SANDBOX}/git-push-attempts"
   echo "0" > "${SANDBOX}/git-fetch-payload-attempts"
+  echo "0" > "${SANDBOX}/git-clone-attempts"
+  echo "0" > "${SANDBOX}/git-fetch-fbc-attempts"
   echo "0" > "${SANDBOX}/yq-payload-calls"
+  : > "${SANDBOX}/git-clone-args.log"
+  : > "${SANDBOX}/git-fetch-payload-args.log"
+  : > "${SANDBOX}/git-clone-shallow"
+  : > "${SANDBOX}/git-payload-commit-count"
   : > "${SANDBOX}/git-ops.log"
   : > "${SANDBOX}/kubectl-calls.jsonl"
   : > "${SANDBOX}/curl-requests.jsonl"
@@ -476,17 +482,56 @@ verify_askpass_contract() {
 
 if [[ "\${subcmd}" == "clone" ]]; then
   verify_askpass_contract
+  if [[ "\${target_repo}" == "payload" ]]; then
+    ccnt=\$(cat "\${SANDBOX}/git-clone-attempts" 2>/dev/null || echo 0)
+    ccnt=\$((ccnt + 1))
+    echo "\${ccnt}" > "\${SANDBOX}/git-clone-attempts"
+    printf '%s\n' "\$*" >> "\${SANDBOX}/git-clone-args.log"
+    if [[ -n "\${STUB_GIT_CLONE_SLEEP_SECS:-}" ]]; then
+      sleep "\${STUB_GIT_CLONE_SLEEP_SECS}"
+    fi
+    if [[ -n "\${STUB_GIT_CLONE_FAIL_COUNT:-}" && "\${ccnt}" -le "\${STUB_GIT_CLONE_FAIL_COUNT}" ]]; then
+      if [[ "\${STUB_GIT_CLONE_PARTIAL_DIR:-0}" == "1" ]]; then
+        mkdir -p "cnv-fbc-payloads-new/.git"
+      fi
+      if [[ "\${STUB_GIT_CLONE_ECHO_TOKEN:-0}" == "1" && -n "\${EXPECTED_GITHUB_TOKEN:-}" ]]; then
+        _echo_tok="\${EXPECTED_GITHUB_TOKEN%\$'\\n'}"
+        _echo_tok="\${_echo_tok%\$'\\r'}"
+        echo "fatal: remote error auth=\${_echo_tok}" >&2
+      fi
+      echo "fatal: simulated payload clone timeout #\${ccnt}" >&2
+      exit 124
+    fi
+  fi
   "\${REAL_GIT}" "\$@"
+  if [[ "\${target_repo}" == "payload" && -d "cnv-fbc-payloads-new/.git" ]]; then
+    "\${REAL_GIT}" -C "cnv-fbc-payloads-new" rev-parse --is-shallow-repository > "\${SANDBOX}/git-clone-shallow" 2>/dev/null || true
+  fi
   if [[ -f "cnv-fbc-payloads-new/.git/config" ]]; then
     cp "cnv-fbc-payloads-new/.git/config" "\${SANDBOX}/captured-git-config"
   fi
   exit 0
 fi
 
+if [[ "\${subcmd}" == "fetch" && "\${target_repo}" == "fbc" ]]; then
+  fcnt=\$(cat "\${SANDBOX}/git-fetch-fbc-attempts" 2>/dev/null || echo 0)
+  fcnt=\$((fcnt + 1))
+  echo "\${fcnt}" > "\${SANDBOX}/git-fetch-fbc-attempts"
+  if [[ -n "\${STUB_GIT_FBC_FETCH_SLEEP_SECS:-}" ]]; then
+    sleep "\${STUB_GIT_FBC_FETCH_SLEEP_SECS}"
+  fi
+  if [[ -n "\${STUB_GIT_FBC_FETCH_FAIL_COUNT:-}" && "\${fcnt}" -le "\${STUB_GIT_FBC_FETCH_FAIL_COUNT}" ]]; then
+    echo "fatal: simulated cnv-fbc fetch timeout #\${fcnt}" >&2
+    exit 124
+  fi
+  exec "\${REAL_GIT}" "\$@"
+fi
+
 if [[ "\${subcmd}" == "fetch" && "\${target_repo}" == "payload" ]]; then
   fcnt=\$(cat "\${SANDBOX}/git-fetch-payload-attempts" 2>/dev/null || echo 0)
   fcnt=\$((fcnt + 1))
   echo "\${fcnt}" > "\${SANDBOX}/git-fetch-payload-attempts"
+  printf '%s\n' "\$*" >> "\${SANDBOX}/git-fetch-payload-args.log"
   if [[ "\${GIT_WRAPPER_MODE:-}" == "race_and_transient_fetch_fail" && "\${fcnt}" -eq 1 ]]; then
     echo "fatal: unable to access origin: simulated transient fetch failure #1" >&2
     exit 128
@@ -494,6 +539,11 @@ if [[ "\${subcmd}" == "fetch" && "\${target_repo}" == "payload" ]]; then
   if [[ "\${GIT_WRAPPER_MODE:-}" == "race_once_then_all_fetch_fail" ]]; then
     echo "fatal: unable to access origin: simulated persistent fetch failure #\${fcnt}" >&2
     exit 128
+  fi
+  if [[ "\${STUB_RECORD_PAYLOAD_COMMIT_COUNT:-0}" == "1" ]]; then
+    "\${REAL_GIT}" "\$@"
+    "\${REAL_GIT}" rev-list --count origin/main > "\${SANDBOX}/git-payload-commit-count" 2>/dev/null || true
+    exit 0
   fi
   exec "\${REAL_GIT}" "\$@"
 fi
@@ -573,6 +623,18 @@ RACEEOF
         GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "\${REAL_GIT}" -C "\${race_dir}" add "\${lane_rel}"
         GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "\${REAL_GIT}" -C "\${race_dir}" -c user.name="racer" -c user.email="racer@redhat.com" \
           commit -q -m "Competing same-lane payload \${remote_ver}"
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "\${REAL_GIT}" -C "\${race_dir}" push -q origin main
+      fi
+      exec "\${REAL_GIT}" "\$@"
+      ;;
+    race_stale_branch_merge)
+      if [[ "\${cnt}" -eq 1 ]]; then
+        race_dir="\${SANDBOX}/race-stale-merge-clone"
+        rm -rf "\${race_dir}"
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "\${REAL_GIT}" clone -q "file://\${BARE_PAYLOAD_REPO}" "\${race_dir}"
+        GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "\${REAL_GIT}" -C "\${race_dir}" \
+          -c user.name="racer" -c user.email="racer@redhat.com" \
+          merge -q --no-ff --no-edit "origin/\${RACE_STALE_BRANCH:-stale-branch}"
         GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 "\${REAL_GIT}" -C "\${race_dir}" push -q origin main
       fi
       exec "\${REAL_GIT}" "\$@"
